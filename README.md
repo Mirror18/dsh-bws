@@ -1,6 +1,6 @@
 # dsh-bws
 
-DSH Web GUI 里的**本地加密凭证金库**：口令派生密钥，密文落 SQLite，索引随 git 推到你自己的远端。
+DSH Web GUI 里的**本地加密凭证金库**：口令包裹金库密钥，密文落 SQLite，索引随 git 推到你自己的远端。
 
 设置 → 内置插件 → **凭证金库**。
 
@@ -32,7 +32,7 @@ node ~/src/dsh-bws/bin/dsh-bws.mjs --help
 机器上原本散着多处明文：`~/.dsh/.credentials.yaml`、各项目的 `.env`、systemd unit 里的环境变量、`~/server-keys/*/secret.env`。dsh-bws 把这些收进一个金库，机器上只留密文。
 
 - **没有云端依赖**：不联网也能解锁、取值；同步只在推送/拉取时发生。
-- **没有主密码服务器**：口令只用于 `scrypt` 派生 32 字节密钥，不保存、不上传。
+- **没有主密码服务器**：口令只用于 `scrypt` 派生解锁密钥（KEK），不保存、不上传。（0.4 起新库用信封加密：口令派生 KEK，只包裹随机的 vaultKey；换口令不用重加密。）
 - **明文只在一次调用内出现**：面板「显示值」的那次响应，或 `dsh-bws run` 注入的那次子进程环境。不写日志、不落盘、不进会话记录。
 
 ## 分层与授权
@@ -62,6 +62,14 @@ $DSH_HOME/dsh-bws/            # 默认 ~/.dsh/dsh-bws
 ```
 
 `DSH_BWS_DATA_DIR` 可以整体改目录。
+
+密文用 AES-256-GCM，AAD 绑定「键名 + 分组 + revision」：把一条密文搬到另一条、改名或改版本都会解不开。
+每次导出还会写 `meta/manifest.json`（各文件与每条密文的 SHA-256 + HMAC），拉取时先验清单再落库，
+能拒绝篡改、旧快照回滚和删清单降级；新机首次拉取的清单会挂起，等用远端口令解锁时补验。
+有密钥且加密格式一致时会先试算 HMAC：空库同 KDF 验过就直接接受，验不过且本地有凭证则直接拒绝。
+补验失败会保持挂起并拒绝解锁，连续重试不会绕过；确认远端修复后，可在锁定状态下点「重新拉取远端清单」再解锁。
+如果拉取途中被锁定（且此前没有待补验的挂起项），本次拉取会直接中止，解锁后重新拉取即可。
+经典库跨机换口令后，挂起的旧机无法自动恢复，会提示清空本地金库后重新拉取（信封库不需要）。
 
 ## 同步
 
@@ -104,8 +112,11 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 
 **多机（甲方案：搬钥匙，不搬仓）**：`dsh-bws key export --out <文件>` → 另一台机器
 `dsh-bws key import <文件>`（导入前会先验证能不能开库，对不上 exit 3）→ 面板点「用本机钥匙解锁」。
-钥匙文件等同于金库钥匙，用 scp / 密码管理器搬，别放进仓库。同一口令在所有机器通用
-（盐与验证锚随仓库同步），改口令会重新封装全部密文，旧口令立即失效。
+钥匙文件就是解锁凭据（信封库存 KEK，经典库存数据密钥），等同于金库钥匙：用 scp / 密码管理器搬，
+别放进仓库。信封库的 vaultKey 用 KEK 包裹后随仓库同步，所以同一口令在所有机器通用；
+换口令只重新包裹 vaultKey，旧口令立即失效，其它机器解锁状态下 pull 后用新口令解锁即可。
+经典库（0.4 之前建的）换口令仍会逐条重加密，多机需要重建本地金库（见 DEPLOY §6），
+也可以先用 `dsh-bws upgrade-envelope` 一次性升级成信封库。
 
 **自启动/无人在场**怎么取用（口令文件、systemd-creds、系统级 unit、ssh 隧道改法）见
 [`docs/SERVICES.md`](docs/SERVICES.md)。
@@ -135,8 +146,12 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 | 路由 | 作用 |
 |---|---|
 | `GET /bws/status` | initialized / locked / 条数 / 远端 / 最近同步 / 空闲锁定分钟数 |
-| `POST /bws/setup` | 首次建库（口令 ≥ 8） |
-| `POST /bws/unlock` · `POST /bws/lock` | 解锁/锁定（解锁状态只在进程内） |
+| `POST /bws/setup` | 首次建库（口令 ≥ 8；同时写 key / passphrase 文件） |
+| `POST /bws/unlock` · `POST /bws/lock` | 解锁/锁定（解锁状态只在进程内；`unlock` 支持 `useKeyFile`） |
+| `POST /bws/passwd` | 换主口令（`current`+`next`，或 `useKeyFile`+`next`；信封库只换包裹） |
+| `POST /bws/passphrase/save` · `POST /bws/keyfile/save` | 把当前口令/钥匙保存到本机（0600） |
+| `POST /bws/credential/check` | 本机保存的钥匙/口令是否还能开库 |
+| `POST /bws/upgrade-envelope` | 把经典库一次性升级为信封加密（需要当前口令） |
 | `GET /bws/vault` · `GET /bws/groups` | 元数据索引（**无值**） |
 | `POST /bws/groups/save` | 保存分组层级与授权 |
 | `POST /bws/secret/<KEY>/reveal` | 取一次明文（未解锁 423） |
@@ -146,7 +161,7 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 | `POST /bws/import-bws` | 从 Bitwarden Secrets Manager 一次性迁移 |
 | `POST /bws/config/save` | 面板设置（`autoLockMinutes` 0–240，0=关闭） |
 
-空闲超过 `autoLockMinutes`（默认 15 分钟，可在面板「同步」页改）没有任何 `/bws/*` 访问时，服务端会自动 `lock()`；面板每 30 秒探一次状态，发现被锁就回到口令门。
+空闲超过 `autoLockMinutes`（默认 15 分钟，可在面板「同步」页改）没有**除状态轮询以外**的 `/bws/*` 请求时，服务端会自动 `lock()`。面板每 30 秒的 `GET /bws/status` 探测不算活动，所以开着面板也会按时锁定；其它请求（打开/保存面板、CLI 不经过 HTTP）会续期。
 
 写操作要求 `x-dsh-bws: 1` 头 + `application/json`（浏览器会先发 CORS 预检，跨站页面伪造不了）。宿主路由不在 `/api` 的 cookie 认证之后，所以还要求 Host 头是 loopback。
 
@@ -154,7 +169,7 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 
 - **argv 会进进程表**：`dsh-bws run` 的命令行本身对同机其他用户可见；值只走环境变量，所以别在命令行里 `echo $SECRET`。
 - **解锁状态在进程里**：dsh-web 重启后要重新解锁；依赖它的服务需要在解锁后再启动。
-- **口令丢了就没了**：没有找回通道。换口令 = 用新口令重建金库并重新导入。
+- **口令丢了就没了**：没有找回通道。换口令用面板「同步 → 主口令」或 `dsh-bws passwd`：信封库只重新包裹 vaultKey（不重加密），经典库会逐条重加密。两者都不需要重建金库；经典库的多机换口令仍需按 DEPLOY §6 重建各机本地库。
 - 不提供 TOTP、浏览器自动填充——那是个人保险库（`bw`）的事，本插件管的是机器上服务的凭证。
 
 ## 开发
@@ -162,7 +177,7 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 无构建步骤：Host 是 ESM（`index.js` + `lib/`），客户端是手写的 `window.__ModuleLoader__` 模块（`client.js`）。
 
 ```bash
-node --test test/          # 存储 / 同步 / 路由 / CLI
+node --test test/*.test.js   # e2e：单机 / 工具 / CLI / 双机同步 / 空闲锁定
 ```
 
 装法（开发时用链接）：

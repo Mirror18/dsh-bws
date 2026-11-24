@@ -39,9 +39,10 @@ curl -s http://127.0.0.1:3080/bws/status
 
 设置 → 内置插件 → **凭证金库** → 输入口令两次 → 创建金库。
 
-- 口令 ≥ 8 字符，只用于 `scrypt(N=32768,r=8,p=1)` 派生密钥。创建时会自动写一份到
-  `~/.config/dsh-bws/passphrase`（0600），让 systemd 服务与终端命令能免交互解锁；
-  不想要这份副本就 `rm` 掉，改成每次手动解锁。
+- 口令 ≥ 8 字符，只用于 `scrypt(N=32768,r=8,p=1)` 派生 KEK；0.4 起新库默认信封加密（KEK 只包裹随机 vaultKey）。创建时会自动写两份本机文件：
+  `~/.config/dsh-bws/key`（base64 32 字节，0600）和 `~/.config/dsh-bws/passphrase`（明文备份，0600）。
+  CLI 与服务优先用钥匙文件，不需要口令；`dsh-bws passwd` 换口令时会同时重写这两份。
+  不想要明文副本就 `rm ~/.config/dsh-bws/passphrase`，之后靠钥匙文件或手动解锁。
 - 建库会在 `~/.dsh/dsh-bws/` 生成 `vault.db` 与空的 `repo/` git 仓库。
 - 口令丢了没有找回通道；请自己留在密码管理器里（这是唯一需要人记的东西）。
 
@@ -82,9 +83,11 @@ export BWS_ACCESS_TOKEN=...        # 或放 ~/.config/bws/access-token
 
 服务进程需要非交互取值，三种方式，按安全强度排序：
 
-**A. 由 dsh-web 解锁后，服务从面板取（最干净，但依赖 dsh-web 先起）**
+**A. 由 dsh-web 解锁后取（最干净，但依赖 dsh-web 先起）**
 
-暂时只能人工在面板里取值。等 `bws-secrets` skill 与工具上线后，agent 也能取。
+面板里可手动查看/复制。Agent 用 `bws_list` / `bws_run` / `bws_grant` 工具：workspace 需要先在
+「授权」页拿到对应分组的 read 权限，`bws_run` 会把值注入环境变量再执行命令，值不进会话。
+本机终端命令则直接用钥匙文件（`dsh-bws run -- ...`），无需口令。
 
 **B. 口令文件 + `dsh-bws run`（可自动化；建库时已自动写好，见 `docs/SERVICES.md`）**
 
@@ -98,10 +101,10 @@ systemd unit：
 ```ini
 [Service]
 Environment=DSH_BWS_DATA_DIR=%h/.dsh/dsh-bws
-ExecStart=/usr/bin/env node %h/src/dsh-bws/bin/dsh-bws.mjs run \
-  # 默认就用 %h/.config/dsh-bws/key，无需参数 \
-  -- /path/to/your-service
+ExecStart=/usr/bin/env node %h/src/dsh-bws/bin/dsh-bws.mjs run -- /path/to/your-service
 ```
+
+（默认读取 `%h/.config/dsh-bws/key`，不需要额外参数；续行里不能夹注释。）
 
 **C. 环境变量（最方便的临时手段，别进 unit 文件）**
 
@@ -129,12 +132,29 @@ DSH_BWS_PASSPHRASE='...' dsh-bws run -- ./script.sh
 
 `key import` 会先验证这把钥匙能不能打开本机金库（对不上直接 exit 3，不会写坏文件）。
 
-> 钥匙文件 = 解锁密钥本身。谁拿到它谁能解密，所以用 scp / 密码管理器搬，**不要**放进仓库、聊天或公开位置。
+> 钥匙文件 = 解锁凭据（信封库存 KEK，经典库存数据密钥）。谁拿到它谁能解密，所以用 scp / 密码管理器搬，
+> **不要**放进仓库、聊天或公开位置。
 > 丢了钥匙就用主口令重新解锁一次，再「保存到本机」。
 
-**换口令（原地）：** 面板「同步 → 主口令」或 `dsh-bws passwd`：输当前口令 + 新口令两次 → 生成新盐、
-用新密钥逐条重新封装密文（本机 24 条约 0.1 秒）→ 同时重写本机 `key` 与 `passphrase` 文件 → 提交。
-推上去后：其它机器用**新口令**解锁，或重新 `key import` 这台机器的新钥匙。旧口令立刻失效。
+**换口令（原地）：** 面板「同步 → 主口令」或 `dsh-bws passwd`：输当前口令 + 新口令两次 →
+生成新盐与新 KEK → 同时重写本机 `key` 与 `passphrase` 文件 → 提交。
+
+- **信封库（0.4+ 新建）**：只重新包裹 vaultKey，密文一条不动。推上去后，其它机器**先解锁**再 pull：
+  清单验过后采纳远端 kdf + 包裹并自动锁定，用**新口令**解锁即可，数据不用重建；旧口令立刻失效。
+- **经典库（0.4 之前新建）**：仍会逐条重加密。其它机器本地还是旧盐，直接拉取会报
+  「仓库与本地金库的盐不一致」。确认本机没有未推送改动后，把本地金库移到备份
+  （`mv ~/.dsh/dsh-bws ~/.dsh/dsh-bws.bak`），重启 dsh-web → 重新建库（占位口令）→ 填远端 →
+  拉取（采纳远端盐）→ 用**新口令**解锁；要免交互再 `dsh-bws key import` A 导出的新钥匙。
+
+**升级成信封库（经典库一次性操作）：**
+
+```bash
+dsh-bws upgrade-envelope      # 或面板里调 POST /bws/upgrade-envelope {passphrase}
+```
+
+会生成随机 vaultKey、把现有密文一次性重加密、更新 `meta/kdf.json` 的 `format` 与
+`vaultKeyWrapped`，并把本机钥匙文件改成 KEK。之后换口令只换包裹。**其它机器必须清空本地金库后
+重新拉取一次**（它们手里只有旧的数据密钥，无法验证新仓库的清单），再用同一口令解锁。
 
 **轮换密钥：** 直接改值即可；git 历史里的旧密文抹不掉，真正作废要轮换上游（重新签发 token / 换数据库密码）。
 

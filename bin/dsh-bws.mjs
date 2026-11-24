@@ -5,13 +5,26 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { openStore, KEY_RE } from '../lib/store.js'
+import { openStore, KEY_RE, blobAad } from '../lib/store.js'
 import { deriveKey, open as openBlob, newSalt, KDF_DEFAULTS } from '../lib/crypto.js'
+import * as git from '../lib/sync.js'
 
 const { mkdir, writeFile, chmod } = fs.promises
 const { tmpdir } = os
 const { join, dirname, resolve } = path
 const unlinkSync = fs.unlinkSync
+
+/** 把 git/sqlite 的原始错误压成一行，避免把整段 stderr 甩给用户。 */
+function describeFailure (err) {
+  const text = `${err?.stderr ?? ''}`.trim() || `${err?.message ?? err}`
+  return text
+    .replace(/^Command failed:[^:]*:/, '')
+    .replace(/^Error:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .replace(/Location:.*$/i, '')
+    .slice(0, 200)
+    .trim() || '未知错误'
+}
 
 /** `~/x` 展开到家目录；其余按当前目录解析。 */
 function resolveHome (input) {
@@ -29,8 +42,8 @@ const USAGE = `dsh-bws — 本地加密凭证金库
   dsh-bws run [--group <分组>] [--key <KEY>]... [--file KEY[=路径]]... -- <命令> [参数...]
       把选中的密钥注入环境变量后执行命令（systemd 自启动用这个）。
       --file KEY 会把该密钥写成 0600 文件，并在环境里给出 DSH_BWS_FILE_<KEY> 路径。
-                                                注入环境变量后执行命令
   dsh-bws passwd                                改主口令（写回本机口令文件）
+  dsh-bws upgrade-envelope                      把经典库一次性升级为信封加密（之后换口令只换包裹）
   dsh-bws check                                 校验口令能否解开
 
 数据目录（按优先级）：--data-dir <目录> → $DSH_BWS_DATA_DIR → $DSH_HOME/dsh-bws → ~/.dsh/dsh-bws
@@ -179,6 +192,23 @@ async function readPassphrase (options) {
   return readHidden('主口令: ')
 }
 
+/**
+ * 先试钥匙文件，再试口令来源。
+ * 隐式默认钥匙文件失效时回退到口令（典型场景：另一台机器改了主口令，钥匙文件过期了）；
+ * 显式 --key-file 失效则直接报错，避免用户拿错文件却悄悄用别的方式解锁。
+ */
+async function readOldKey (store, options, kdf) {
+  const fromFile = readKeyFile(options)
+  if (fromFile) {
+    if (store.checkKey(fromFile) !== false) return fromFile
+    if (options.keyFile) fail(3, `钥匙文件打不开这个金库：${options.keyFile}`)
+  } else if (options.keyFile) {
+    // 显式指定的文件不存在时不要悄悄改用口令：那会让调用方以为用的是指定凭据。
+    fail(3, `指定的钥匙文件不存在或格式不对：${options.keyFile}`)
+  }
+  return deriveKey(await readPassphrase(options), kdf.salt, kdf.params)
+}
+
 /** 打开并解锁；口令错就以 3 退出。 */
 async function openUnlocked (options) {
   const dir = dataDir(options)
@@ -187,18 +217,49 @@ async function openUnlocked (options) {
   const store = openStore(dbPath)
   const kdf = store.kdf()
   if (!kdf) fail(5, '金库尚未初始化（缺少 KDF 参数）。')
-  const key = readKeyFile(options) ?? deriveKey(await readPassphrase(options), kdf.salt, kdf.params)
+  const key = await readOldKey(store, options, kdf)
   const verified = store.checkKey(key)
   if (verified === false) fail(3, '口令不正确')
   if (verified === null) {
     const probe = store.list({ includeDeleted: true })[0]
     const blob = probe ? store.blobOf(probe.key) : null
     if (blob) {
-      try { openBlob(key, blob) } catch { fail(3, '口令不正确') }
+      try { openBlob(key, blob, blobAad(probe.key, probe.group, probe.revision)) } catch { fail(3, '口令不正确') }
     }
   }
   store.unlock(key)
+  let pendingCheck
+  try {
+    pendingCheck = store.verifyPendingManifest()
+  } catch (err) {
+    store.close()
+    fail(3, describeFailure(err))
+  }
+  if (pendingCheck && pendingCheck.relock) {
+    store.close()
+    fail(3, '远端金库已更换密钥包裹：数据已按已验证清单重放，请用新口令重新解锁。')
+  }
+  try { store.migrateBlobFormat() } catch (err) {
+    process.stderr.write(`[dsh-bws] 密文格式升级失败（不影响本次取用）：${describeFailure(err)}\n`)
+  }
   return store
+}
+
+/** 改口令后把仓库也更新掉；失败只警告（本地金库已经换好了，不能因为远端问题报错）。 */
+async function exportAfterRotate (dir, store, message = 'chore: 修改主口令') {
+  let cfg = {}
+  try { cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')) } catch {}
+  const repoDir = cfg.repoDir ? String(cfg.repoDir) : path.join(dir, 'repo')
+  const branch = cfg.branch ? String(cfg.branch) : 'main'
+  try {
+    fs.mkdirSync(repoDir, { recursive: true, mode: 0o700 })
+    store.exportTo(repoDir)
+    await git.ensureRepo(repoDir, { branch })
+    const commit = await git.commitAll(repoDir, message)
+    process.stdout.write(`已更新仓库：${repoDir}${commit.committed ? `（提交 ${commit.sha}）` : '（无变化）'}\n`)
+  } catch (err) {
+    process.stderr.write(`警告：本地口令已更新，但仓库导出/提交失败：${err.message}\n`)
+  }
 }
 
 function selectSecrets (store, options) {
@@ -230,14 +291,14 @@ if (command === 'passwd' || command === 'passphrase') {
   const store = openStore(dbPath)
   const kdf = store.kdf()
   if (!kdf) fail(5, '金库尚未初始化（缺少 KDF 参数）。')
-  const oldKey = readKeyFile(options) ?? deriveKey(await readPassphrase(options), kdf.salt, kdf.params)
+  const oldKey = await readOldKey(store, options, kdf)
   const verified = store.checkKey(oldKey)
   if (verified === false) fail(3, '当前口令不正确')
   if (verified === null) {
     const probe = store.list({ includeDeleted: true })[0]
     const probeBlob = probe ? store.blobOf(probe.key) : null
     if (probeBlob) {
-      try { openBlob(oldKey, probeBlob) } catch { fail(3, '当前口令不正确') }
+      try { openBlob(oldKey, probeBlob, blobAad(probe.key, probe.group, probe.revision)) } catch { fail(3, '当前口令不正确') }
     }
   }
   const next = options.newPassphrase ?? await readHidden('新主口令: ')
@@ -247,14 +308,69 @@ if (command === 'passwd' || command === 'passphrase') {
     if (next !== again) fail(2, '两次输入不一致')
   }
   store.unlock(oldKey)
+  let pendingCheck
+  try {
+    pendingCheck = store.verifyPendingManifest()
+  } catch (err) {
+    store.close()
+    fail(3, describeFailure(err))
+  }
+  if (pendingCheck && pendingCheck.relock) {
+    store.close()
+    fail(3, '远端金库已更换密钥包裹：请先用新口令重新解锁，再换口令。')
+  }
   const salt = newSalt()
   const rotated = store.rotate(deriveKey(next, salt), salt, KDF_DEFAULTS)
   const file = defaultPassphraseFile()
   fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   fs.writeFileSync(file, next + '\n', { mode: 0o600 })
-  try { fs.writeFileSync(defaultKeyFile(), store.keySnapshot().toString('base64') + '\n', { mode: 0o600 }) } catch {}
-  process.stdout.write(`已换钥：${rotated} 条密文重新加密；口令已写入 ${file}\n`)
-  process.stdout.write('记得在面板「同步」里推送，让其它机器拿到新密文。\n')
+  try { fs.writeFileSync(defaultKeyFile(), store.credentialSnapshot().toString('base64') + '\n', { mode: 0o600 }) } catch {}
+  if (rotated === 0) {
+    process.stdout.write(`已换口令：只重新包裹金库密钥，密文未改；口令已写入 ${file}\n`)
+  } else {
+    process.stdout.write(`已换钥：${rotated} 条密文重新加密；口令已写入 ${file}\n`)
+  }
+  await exportAfterRotate(dir, store)
+  if (rotated === 0) {
+    process.stdout.write('其它机器解锁状态下 pull 即可采纳新包裹，然后用新口令解锁；无需重建金库。\n')
+  } else {
+    process.stdout.write('其它机器的本地盐已过期，不能直接 pull：把本地金库目录移走后重新建库并拉取，再用新口令解锁。\n')
+  }
+  store.close()
+  process.exit(0)
+}
+
+if (command === 'upgrade-envelope' || command === 'upgrade') {
+  const dir = dataDir(options)
+  const dbPath = path.join(dir, 'vault.db')
+  if (!fs.existsSync(dbPath)) fail(5, `金库未初始化（${dbPath} 不存在）。先在 DSH 设置里创建。`)
+  const store = openStore(dbPath)
+  const kdf = store.kdf()
+  if (!kdf) fail(5, '金库尚未初始化（缺少 KDF 参数）。')
+  if (store.kdfFormat() === 'envelope') {
+    store.close()
+    process.stdout.write('这个金库已经是信封加密，不需要升级。\n')
+    process.exit(0)
+  }
+  const keK = deriveKey(await readPassphrase(options), kdf.salt, kdf.params)
+  const verified = store.checkKey(keK)
+  if (verified === false) { store.close(); fail(3, '当前口令不正确') }
+  if (verified === null) {
+    const probe = store.list({ includeDeleted: true })[0]
+    const probeBlob = probe ? store.blobOf(probe.key) : null
+    if (probeBlob) {
+      try { openBlob(keK, probeBlob, blobAad(probe.key, probe.group, probe.revision)) } catch { store.close(); fail(3, '当前口令不正确') }
+    }
+  }
+  store.unlock(keK)
+  let pendingCheck
+  try { pendingCheck = store.verifyPendingManifest() } catch (err) { store.close(); fail(3, describeFailure(err)) }
+  if (pendingCheck && pendingCheck.relock) { store.close(); fail(3, '远端金库已更换密钥包裹：请先用新口令重新解锁，再升级。') }
+  const result = store.upgradeToEnvelope(keK)
+  try { fs.writeFileSync(defaultKeyFile(), store.credentialSnapshot().toString('base64') + '\n', { mode: 0o600 }) } catch {}
+  process.stdout.write(`已升级为信封加密：一次性重加密 ${result.rows} 条；本机钥匙文件已更新为 KEK。\n`)
+  await exportAfterRotate(dir, store, 'chore: 升级为信封加密')
+  process.stdout.write('其它机器需要清空本地金库后重新拉取（它们只能拿到旧的数据密钥），再用同一口令解锁；之后换口令只换包裹。\n')
   store.close()
   process.exit(0)
 }
@@ -269,6 +385,7 @@ if (command === 'key') {
     const key = readKeyFile(options)
     if (!key) fail(3, `本机没有可用的钥匙文件：${defaultKeyFile()}。先在面板里解锁并「保存到本机」。`)
     const out = options.out ? path.resolve(resolveHome(options.out)) : path.join(process.cwd(), `dsh-bws-key-${os.hostname()}`)
+    if (fs.existsSync(out)) fail(4, `目标文件已存在，拒绝覆盖：${out}（先删掉它，或用 --out 指定别的路径）`)
     fs.writeFileSync(out, key.toString('base64') + '\n', { mode: 0o600 })
     process.stdout.write(`已导出钥匙文件：${out}（0600，Unix 换行）\n`)
     process.stdout.write('搬到另一台机器后执行：dsh-bws key import <该文件>\n')
@@ -381,6 +498,9 @@ if (command === 'run' || command === 'exec') {
 
   // --file：把密钥写成 0600 文件（供 ssh -i、PGPASSFILE 这类只认路径的消费者）。
   const materialized = []
+  // 先注册 exit 兜底：后面任何 fail()/异常退出都还能清掉已经写出的明文文件。
+  const cleanup = () => { if (options.keepFiles) return; for (const file of materialized) { try { unlinkSync(file) } catch {} } }
+  process.on('exit', cleanup)
   if (options.files.length > 0) {
     const runtimeDir = options.runtimeDir || join(process.env.XDG_RUNTIME_DIR || tmpdir(), 'dsh-bws')
     await mkdir(runtimeDir, { recursive: true, mode: 0o700 })
@@ -390,10 +510,22 @@ if (command === 'run' || command === 'exec') {
       const key = eq === -1 ? spec : spec.slice(0, eq)
       if (!key) fail(2, '--file 用法：--file KEY 或 --file KEY=/某个/路径')
       if (!present.has(key)) { store.close(); fail(4, `--file 指定的密钥不存在或未被选中：${key}`) }
-      const target = eq === -1 ? join(runtimeDir, key.toLowerCase()) : resolveHome(spec.slice(eq + 1))
+      const explicitPath = eq !== -1
+      const target = explicitPath ? resolveHome(spec.slice(eq + 1)) : join(runtimeDir, key.toLowerCase())
+      if (explicitPath && fs.existsSync(target)) {
+        store.close()
+        fail(4, `目标文件已存在，拒绝覆盖：${target}。先删掉它，或换一个路径。`)
+      }
       await mkdir(dirname(target), { recursive: true, mode: 0o700 })
       const value = store.reveal(key)
-      await writeFile(target, value, { mode: 0o600 })
+      try {
+        // wx：目标已存在（包括符号链接）就失败，绝不截断已有文件。
+        await writeFile(target, value, { mode: 0o600, flag: 'wx' })
+      } catch (err) {
+        store.close()
+        if (err && err.code === 'EEXIST') fail(4, `目标文件已存在，拒绝覆盖：${target}。先删掉它，或换一个路径。`)
+        fail(2, `写入凭证文件失败（${target}）：${err && err.message ? err.message : err}`)
+      }
       await chmod(target, 0o600)
       env['DSH_BWS_FILE_' + key] = target
       materialized.push(target)
@@ -401,7 +533,6 @@ if (command === 'run' || command === 'exec') {
   }
   store.close()
 
-  const cleanup = () => { if (options.keepFiles) return; for (const file of materialized) { try { unlinkSync(file) } catch {} } }
   const note = [
     `注入 ${injected.length} 个变量：${injected.slice(0, 10).join(', ')}${injected.length > 10 ? ' …' : ''}`,
     materialized.length > 0 ? `物化 ${materialized.length} 个文件：${materialized.join(', ')}` : ''

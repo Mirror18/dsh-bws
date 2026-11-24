@@ -14,7 +14,7 @@ import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
-import { openStore, normalizeLevel, KEY_RE, nowIso } from './lib/store.js'
+import { openStore, normalizeLevel, KEY_RE, isSafeGroupId, nowIso, blobAad } from './lib/store.js'
 import { deriveKey, newSalt, KDF_DEFAULTS, open as openBlobForCheck } from './lib/crypto.js'
 import * as git from './lib/sync.js'
 import { registerTools } from './lib/tools.js'
@@ -219,21 +219,33 @@ function touchActivity () {
   lastActivityAt = Date.now()
 }
 
+/** 检查一次空闲状态；拆出来是为了能在测试里直接推进时间。 */
+function tickAutoLock () {
+  const store = state.store
+  if (!store || store.isLocked() || lastActivityAt === 0) return false
+  const minutes = Number(state.config?.autoLockMinutes ?? 15)
+  if (!(minutes > 0)) return false
+  if (Date.now() - lastActivityAt < minutes * 60_000) return false
+  store.lock()
+  lastActivityAt = 0
+  state.unlockedAt = null
+  console.log('[dsh-bws] 空闲超过 ' + minutes + ' 分钟，已自动锁定')
+  return true
+}
+
 /** 每 30 秒检查一次：超过 autoLockMinutes 没有访问就锁定（0 = 关闭）。 */
 function startAutoLockTimer () {
-  const timer = setInterval(() => {
-    const store = state.store
-    if (!store || store.isLocked() || lastActivityAt === 0) return
-    const minutes = Number(state.config?.autoLockMinutes ?? 15)
-    if (!(minutes > 0)) return
-    if (Date.now() - lastActivityAt < minutes * 60_000) return
-    store.lock()
-    lastActivityAt = 0
-    state.unlockedAt = null
-    console.log('[dsh-bws] 空闲超过 ' + minutes + ' 分钟，已自动锁定')
-  }, 30_000)
+  const timer = setInterval(tickAutoLock, 30_000)
   timer.unref?.()   // 不因为这个定时器把宿主进程挂住
   return () => clearInterval(timer)
+}
+
+/** 测试用钩子：读内部状态、手动推进一次空闲检查（不影响生产路径）。 */
+export const __testing = {
+  state,
+  lastActivityAt: () => lastActivityAt,
+  setLastActivityAt (value) { lastActivityAt = Number(value) || 0 },
+  tickAutoLock
 }
 
 // ---------------------------------------------------------------- 仓库读写
@@ -252,6 +264,29 @@ async function commitRepo (message) {
   return git.commitAll(cfg.repoDir, message)
 }
 
+/**
+ * 落库之后再导出 + 提交仓库。仓库失败不回滚本地数据（那会让用户以为没保存），
+ * 而是返回一条 warning 让面板显示；真正的数据问题仍由调用方决定。
+ */
+async function commitChange (message) {
+  try {
+    await exportRepo()
+    await commitRepo(message)
+    return null
+  } catch (err) {
+    state.lastError = describeFailure(err)
+    console.warn('[dsh-bws] 仓库导出/提交失败：' + describeFailure(err))
+    return '已写入本机金库，但导出/提交仓库失败：' + describeFailure(err)
+  }
+}
+
+async function rememberLastSync (value) {
+  state.lastSync = value
+  try { await saveConfig({ lastSync: value }) } catch (err) {
+    console.warn('[dsh-bws] 记录 lastSync 失败：' + describeFailure(err))
+  }
+}
+
 async function syncPush () {
   const cfg = state.config ?? await loadConfig()
   await exportRepo()
@@ -259,21 +294,46 @@ async function syncPush () {
   const names = (cfg.remotes ?? []).map((r) => r.name)
   if (names.length === 0) return { ok: true, commit, push: { results: [] }, remotes: [] }
   const push = await git.pushAll(cfg.repoDir, names, cfg.branch)
-  state.lastSync = { at: nowIso(), push }
+  await rememberLastSync({ at: nowIso(), push })
   return { ok: push.results.every((r) => r.ok), commit, push }
 }
 
 async function syncPull () {
   const cfg = state.config ?? await loadConfig()
+  // 已锁定时通常拒绝拉取；但 pendingManifest 失败后，重新拉取是唯一的恢复路径。
+  const pendingRecovery = Boolean(getStore().meta('pendingManifest'))
+  const lockedPull = getStore().isLocked()
+  if (lockedPull && !pendingRecovery) throw new Error('金库已锁定：拉取前请先解锁，以便校验仓库完整性清单。')
   await git.ensureRepo(cfg.repoDir, { branch: cfg.branch })
   const names = (cfg.remotes ?? []).map((r) => r.name)
   if (names.length === 0) return { ok: false, error: '还没有配置远端仓库' }
-  const pull = await git.pullAll(cfg.repoDir, names, cfg.branch)
-  const imported = getStore().importFrom(cfg.repoDir)
+  // 本机还是完全空库（没有凭证、分组或授权）时，允许把远端当成「初始历史」整体采纳；
+  // 一旦本地有任何配置，就绝不能用 reset 覆盖，只做正常 merge。
+  const localStore = getStore()
+  const allowUnrelated = localStore.list({ includeDeleted: true }).length === 0 &&
+    localStore.groups().length === 0 && localStore.grants().length === 0
+  const beforePull = await git.head(cfg.repoDir)
+  const pull = await git.pullAll(cfg.repoDir, names, cfg.branch, { allowUnrelated })
+  let imported = null
+  if (pull.results.some((r) => r.ok)) {
+    try {
+      imported = getStore().importFrom(cfg.repoDir, { manifestOnly: lockedPull })
+    } catch (err) {
+      // 合并已经把远端新盐/新密文带进本机仓库，但 import 失败（例如盐不一致）。
+      // 不把工作区留在「新仓库 + 旧数据库」的半截状态：回滚到拉取前，下一次 push
+      // 也不会拿旧盐内容去覆盖远端。
+      try {
+        if (beforePull) await git.resetHard(cfg.repoDir, beforePull)
+      } catch (rollbackErr) {
+        console.warn('[dsh-bws] 拉取失败后回滚仓库失败：' + describeFailure(rollbackErr))
+      }
+      throw err
+    }
+  }
   // 新机器用远端的盐重设了 KDF：内存里那把密钥已经对不上，必须重新解锁。
-  if (imported.saltAdopted) getStore().lock()
-  state.lastSync = { at: nowIso(), pull, imported }
-  return { ok: pull.results.every((r) => r.ok), pull, imported, relock: Boolean(imported.saltAdopted) }
+  if (imported?.relock) getStore().lock()
+  await rememberLastSync({ at: nowIso(), pull, imported })
+  return { ok: pull.results.every((r) => r.ok), pull, imported, relock: Boolean(imported?.relock) }
 }
 
 // ---------------------------------------------------------------- bws 迁移（一次性）
@@ -492,7 +552,9 @@ async function handle (req, res) {
 
   if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return }
 
-  touchActivity()
+  // 面板每 30 秒轮询一次 /status 只是为了看「有没有被锁」；轮询不是用户活动，
+  // 不能给它续期，否则自动锁定永远不会触发（0.3.x 的 bug）。
+  if (!(method === 'GET' && path === `${ROUTE_PREFIX}/status`)) touchActivity()
 
   try {
     if (path === `${ROUTE_PREFIX}/status` && method === 'GET') {
@@ -544,15 +606,14 @@ async function handle (req, res) {
       if (store.kdf()) { sendJson(res, 409, { ok: false, error: '金库已初始化' }); return }
       const salt = newSalt()
       store.seekdf(salt, KDF_DEFAULTS)
-      store.unlock(deriveKey(passphrase, salt))
-      store.setVerifier()
+      // 新库默认信封加密：口令只派生 KEK，数据用随机 vaultKey 加密，换口令不再重加密。
+      store.setEnvelope(deriveKey(passphrase, salt))
       store.setMeta('createdAt', nowIso())
       const savedTo = await savePassphraseFile(passphrase)
-      await saveKeyFile(store.keySnapshot())
-      await exportRepo()
-      await commitRepo('chore: 初始化金库')
+      await saveKeyFile(store.credentialSnapshot())
+      const warning = await commitChange('chore: 初始化金库')
       state.unlockedAt = nowIso()
-      sendJson(res, 200, { ok: true, initialized: true, locked: false, passphraseFile: savedTo })
+      sendJson(res, 200, { ok: true, initialized: true, locked: false, passphraseFile: savedTo, ...(warning ? { warning } : {}) })
       return
     }
 
@@ -576,7 +637,7 @@ async function handle (req, res) {
     if (path === `${ROUTE_PREFIX}/keyfile/save` && method === 'POST') {
       if (!guardWrite(req, res)) return
       const store = getStore()
-      const snapshot = store.keySnapshot()
+      const snapshot = store.credentialSnapshot()
       if (!snapshot) { sendJson(res, 423, { ok: false, error: '金库已锁定：先解锁再保存' }); return }
       const savedTo = await saveKeyFile(snapshot)
       sendJson(res, 200, { ok: true, keyFile: savedTo })
@@ -590,20 +651,15 @@ async function handle (req, res) {
       const store = getStore()
       const kdf = store.kdf()
       if (!kdf) { sendJson(res, 409, { ok: false, error: '金库尚未初始化' }); return }
+      if (store.isLocked()) { sendJson(res, 423, { ok: false, error: '金库已锁定：先解锁再保存口令' }); return }
       const passphrase = String(body.passphrase ?? '')
       if (!passphrase) { sendJson(res, 400, { ok: false, error: '缺少口令' }); return }
       const candidate = deriveKey(passphrase, kdf.salt, kdf.params)
-      const verified = store.checkKey(candidate)
-      if (verified === false) { sendJson(res, 401, { ok: false, error: body.useKeyFile ? '本机的钥匙文件打不开这个金库' : '口令不正确' }); return }
-      if (verified === null) {
-        const probe = store.list({ includeDeleted: true })[0]
-        const probeBlob = probe ? store.blobOf(probe.key) : null
-        if (probeBlob) {
-          try { openBlobForCheck(candidate, probeBlob) } catch { sendJson(res, 401, { ok: false, error: '口令不正确' }); return }
-        }
-      }
+      const snapshot = store.credentialSnapshot()
+      const same = snapshot ? snapshot.equals(candidate) : store.checkKey(candidate) === true
+      if (!same) { sendJson(res, 401, { ok: false, error: '口令不正确' }); return }
       const savedTo = await savePassphraseFile(passphrase)
-      await saveKeyFile(store.keySnapshot())
+      await saveKeyFile(snapshot)
       sendJson(res, 200, { ok: true, passphraseFile: savedTo })
       return
     }
@@ -614,25 +670,80 @@ async function handle (req, res) {
       const store = getStore()
       const kdf = store.kdf()
       if (!kdf) { sendJson(res, 409, { ok: false, error: '金库尚未初始化' }); return }
-      const current = String(body.current ?? '')
       const next = String(body.next ?? '')
       if (next.length < 8) { sendJson(res, 400, { ok: false, error: '新口令至少 8 个字符' }); return }
-      const oldKey = deriveKey(current, kdf.salt, kdf.params)
-      const verified = store.checkKey(oldKey)
-      const probe = verified === null ? store.list({ includeDeleted: true })[0] : null
-      const probeBlob = probe ? store.blobOf(probe.key) : null
-      if (verified === false || (probeBlob && (() => { try { openBlobForCheck(oldKey, probeBlob); return false } catch { return true } })())) {
-        sendJson(res, 401, { ok: false, error: '当前口令不正确' }); return
+      let oldKey
+      if (body.useKeyFile === true) {
+        // 已经用钥匙文件解锁的机器，不必再让用户回忆旧口令
+        oldKey = await readKeyFile()
+        if (!oldKey) { sendJson(res, 401, { ok: false, error: '本机没有可用的钥匙文件' }); return }
+        if (store.checkKey(oldKey) === false) { sendJson(res, 401, { ok: false, error: '本机的钥匙文件打不开这个金库' }); return }
+      } else {
+        oldKey = deriveKey(String(body.current ?? ''), kdf.salt, kdf.params)
+        const verified = store.checkKey(oldKey)
+        const probe = verified === null ? store.list({ includeDeleted: true })[0] : null
+        const probeBlob = probe ? store.blobOf(probe.key) : null
+        if (verified === false || (probeBlob && (() => { try { openBlobForCheck(oldKey, probeBlob, blobAad(probe.key, probe.group, probe.revision)); return false } catch { return true } })())) {
+          sendJson(res, 401, { ok: false, error: '当前口令不正确' }); return
+        }
       }
       const salt = newSalt()
+      let pendingCheck
+      try {
+        // 首次拉取挂起的清单如果还没验过，换口令会把未验证的数据继续封下去，先拦住。
+        pendingCheck = store.verifyPendingManifest()
+      } catch (err) {
+        sendJson(res, 409, { ok: false, error: describeFailure(err) }); return
+      }
+      if (pendingCheck && pendingCheck.relock) {
+        store.lock()
+        sendJson(res, 409, { ok: false, error: '远端金库已更换密钥包裹，请先用新口令重新解锁后再换口令。' }); return
+      }
       const nextKey = deriveKey(next, salt)
       const rotated = store.rotate(nextKey, salt, KDF_DEFAULTS)
       const savedTo = await savePassphraseFile(next)
-      await saveKeyFile(store.keySnapshot())
-      await exportRepo()
-      await commitRepo('chore: 修改主口令')
+      await saveKeyFile(store.credentialSnapshot())
+      const warning = await commitChange('chore: 修改主口令')
       state.unlockedAt = nowIso()
-      sendJson(res, 200, { ok: true, rotated, passphraseFile: savedTo })
+      sendJson(res, 200, { ok: true, rotated, passphraseFile: savedTo, ...(warning ? { warning } : {}) })
+      return
+    }
+
+    if (path === `${ROUTE_PREFIX}/upgrade-envelope` && method === 'POST') {
+      if (!guardWrite(req, res)) return
+      const body = await readJsonBody(req)
+      const store = getStore()
+      const kdf = store.kdf()
+      if (!kdf) { sendJson(res, 409, { ok: false, error: '金库尚未初始化' }); return }
+      if (store.isLocked()) { sendJson(res, 423, { ok: false, error: '金库已锁定：先解锁再升级' }); return }
+      if (store.kdfFormat() === 'envelope') { sendJson(res, 409, { ok: false, error: '这个金库已经是信封加密' }); return }
+      const keK = deriveKey(String(body.passphrase ?? ''), kdf.salt, kdf.params)
+      const verified = store.checkKey(keK)
+      if (verified === false) { sendJson(res, 401, { ok: false, error: '当前口令不正确' }); return }
+      if (verified === null) {
+        // 更老的库没有验证锚：用一条真实密文探测。
+        const probe = store.list({ includeDeleted: true })[0]
+        const blob = probe ? store.blobOf(probe.key) : null
+        if (blob) {
+          try { openBlobForCheck(keK, blob, blobAad(probe.key, probe.group, probe.revision)) } catch { sendJson(res, 401, { ok: false, error: '当前口令不正确' }); return }
+        }
+      }
+      let pendingCheck
+      try { pendingCheck = store.verifyPendingManifest() } catch (err) { sendJson(res, 409, { ok: false, error: describeFailure(err) }); return }
+      if (pendingCheck && pendingCheck.relock) {
+        store.lock()
+        sendJson(res, 409, { ok: false, error: '远端金库已更换密钥包裹，请先用新口令重新解锁后再升级。' }); return
+      }
+      let result
+      try {
+        result = store.upgradeToEnvelope(keK)
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: describeFailure(err) }); return
+      }
+      const savedTo = await savePassphraseFile(String(body.passphrase))
+      await saveKeyFile(store.credentialSnapshot())
+      const warning = await commitChange('chore: 升级为信封加密')
+      sendJson(res, 200, { ok: true, upgraded: result.upgraded, rows: result.rows, passphraseFile: savedTo, ...(warning ? { warning } : {}) })
       return
     }
 
@@ -653,13 +764,40 @@ async function handle (req, res) {
         const probe = store.list({ includeDeleted: true })[0]
         const blob = probe ? store.blobOf(probe.key) : null
         if (blob) {
-          try { openBlobForCheck(key, blob) } catch { sendJson(res, 401, { ok: false, error: '口令不正确' }); return }
+          try { openBlobForCheck(key, blob, blobAad(probe.key, probe.group, probe.revision)) } catch { sendJson(res, 401, { ok: false, error: '口令不正确' }); return }
         }
       }
       store.unlock(key)
+      let verifiedPending = null
+      try {
+        // 新机首次拉取时采纳了远端盐，清单 HMAC 只能等用远端口令解锁后补验。
+        verifiedPending = store.verifyPendingManifest()
+      } catch (err) {
+        store.lock()
+        sendJson(res, 409, { ok: false, error: describeFailure(err) })
+        return
+      }
+      if (verifiedPending && verifiedPending.relock) {
+        store.lock()
+        sendJson(res, 409, { ok: false, error: '远端金库已更换密钥包裹：数据已按已验证清单重放，请用新口令重新解锁。' })
+        return
+      }
+      let warning = null
+      try {
+        // 旧库解锁后把 v1 密文原位升级成带 AAD 的 v2；失败不影响本次解锁，只提示。
+        store.migrateBlobFormat()
+      } catch (err) {
+        warning = '密文格式升级失败：' + describeFailure(err)
+      }
+      try {
+        // 解锁即保存本机钥匙文件：之后 CLI / systemd 才能零输入使用（面板文案也是这么说的）。
+        await saveKeyFile(store.credentialSnapshot())
+      } catch (err) {
+        warning = (warning ? warning + '；' : '') + '保存本机钥匙文件失败：' + describeFailure(err)
+      }
       state.unlockedAt = nowIso()
       state.lastError = null
-      sendJson(res, 200, { ok: true, locked: false })
+      sendJson(res, 200, { ok: true, locked: false, ...(warning ? { warning } : {}) })
       return
     }
 
@@ -697,6 +835,17 @@ async function handle (req, res) {
       const body = await readJsonBody(req)
       const store = getStore()
       if (Array.isArray(body.groups)) {
+        // 分组 id 会直接变成仓库里的目录名；带 /、\ 或 .. 的 id 会写出 secrets/ 之外。
+        const invalid = body.groups
+          .map((g) => g && g.id)
+          .filter((id) => !isSafeGroupId(id))
+        if (invalid.length > 0) {
+          sendJson(res, 400, {
+            ok: false,
+            error: `分组 id 不合法（字母或数字开头，只能包含字母、数字、. _ -，最长 64 字符）：${invalid.map((v) => JSON.stringify(v)).join('、')}`
+          })
+          return
+        }
         // 删除一个分组前先确认没有凭证还挂在里面，否则会出现「分组不存在」的孤儿条目。
         const nextIds = new Set(body.groups.filter((g) => g && typeof g.id === 'string').map((g) => g.id))
         const orphans = new Map()
@@ -725,8 +874,8 @@ async function handle (req, res) {
           .map((g) => ({ workspace: String(g.workspace), group: String(g.group), level: g.level }))
         store.saveGrants(grants)
       }
-      await exportRepo()
-      sendJson(res, 200, { ok: true, groups: store.groups(), grants: store.grants() })
+      const warning = await commitChange('chore: 更新分组与授权')
+      sendJson(res, 200, { ok: true, groups: store.groups(), grants: store.grants(), ...(warning ? { warning } : {}) })
       return
     }
 
@@ -735,6 +884,8 @@ async function handle (req, res) {
       if (!guardWrite(req, res)) return
       const store = getStore()
       if (store.isLocked()) { sendJson(res, 423, { ok: false, error: '金库已锁定，请先解锁' }); return }
+      const existing = store.get(revealMatch[1])
+      if (!existing || existing.deleted) { sendJson(res, 404, { ok: false, error: '凭证不存在或已删除' }); return }
       const value = store.reveal(revealMatch[1])
       sendJson(res, 200, { ok: true, key: revealMatch[1], value, length: Buffer.byteLength(value) })
       return
@@ -747,16 +898,16 @@ async function handle (req, res) {
       if (store.isLocked()) { sendJson(res, 423, { ok: false, error: '金库已锁定，请先解锁' }); return }
       const key = String(body.key ?? '')
       if (!KEY_RE.test(key)) { sendJson(res, 400, { ok: false, error: '键名需匹配 ^[A-Z][A-Z0-9_]*$' }); return }
-      if (store.get(key)) { sendJson(res, 409, { ok: false, error: `键名已存在：${key}` }); return }
+      const existing = store.get(key)
+      if (existing && !existing.deleted) { sendJson(res, 409, { ok: false, error: `键名已存在：${key}` }); return }
       const known = store.groups()
       if (known.length === 0) { sendJson(res, 400, { ok: false, error: '还没有分组：请先在「授权」页新建一个分组' }); return }
       const wanted = String(body.group ?? '')
       if (wanted && !known.some((g) => g.id === wanted)) { sendJson(res, 400, { ok: false, error: `没有这个分组：${wanted}` }); return }
       const group = wanted || known[0].id
       const item = store.put({ key, value: String(body.value ?? ''), group, note: String(body.note ?? '') })
-      await exportRepo()
-      await commitRepo(`feat: add ${key}`)
-      sendJson(res, 200, { ok: true, secret: item })
+      const warning = await commitChange(`feat: add ${key}`)
+      sendJson(res, 200, { ok: true, secret: item, ...(warning ? { warning } : {}) })
       return
     }
 
@@ -766,6 +917,8 @@ async function handle (req, res) {
       const body = await readJsonBody(req)
       const store = getStore()
       if (store.isLocked()) { sendJson(res, 423, { ok: false, error: '金库已锁定，请先解锁' }); return }
+      const existing = store.get(secretMatch[1])
+      if (!existing || existing.deleted) { sendJson(res, 404, { ok: false, error: '凭证不存在或已删除' }); return }
       const patch = {}
       if (body.value !== undefined) patch.value = String(body.value)
       if (body.note !== undefined) patch.note = String(body.note)
@@ -773,11 +926,14 @@ async function handle (req, res) {
         if (!store.groups().some((g) => g.id === body.group)) { sendJson(res, 400, { ok: false, error: `没有这个分组：${body.group}` }); return }
         patch.group = String(body.group)
       }
-      if (body.newKey !== undefined && body.newKey !== '') patch.newKey = String(body.newKey)
+      if (body.newKey !== undefined && body.newKey !== '') {
+        const newKey = String(body.newKey)
+        if (!KEY_RE.test(newKey)) { sendJson(res, 400, { ok: false, error: '新键名需匹配 ^[A-Z][A-Z0-9_]*$' }); return }
+        patch.newKey = newKey
+      }
       const item = store.update(secretMatch[1], patch)
-      await exportRepo()
-      await commitRepo(`feat: update ${item.key}`)
-      sendJson(res, 200, { ok: true, secret: item })
+      const warning = await commitChange(`feat: update ${item.key}`)
+      sendJson(res, 200, { ok: true, secret: item, ...(warning ? { warning } : {}) })
       return
     }
 
@@ -786,10 +942,11 @@ async function handle (req, res) {
       if (!guardWrite(req, res)) return
       const store = getStore()
       if (store.isLocked()) { sendJson(res, 423, { ok: false, error: '金库已锁定，请先解锁' }); return }
+      const existing = store.get(deleteMatch[1])
+      if (!existing || existing.deleted) { sendJson(res, 404, { ok: false, error: '凭证不存在或已删除' }); return }
       const item = store.remove(deleteMatch[1])
-      await exportRepo()
-      await commitRepo(`feat: delete ${deleteMatch[1]}`)
-      sendJson(res, 200, { ok: true, secret: item })
+      const warning = await commitChange(`feat: delete ${deleteMatch[1]}`)
+      sendJson(res, 200, { ok: true, secret: item, ...(warning ? { warning } : {}) })
       return
     }
 
@@ -810,6 +967,11 @@ async function handle (req, res) {
           continue
         }
         injected[item.key] = store.reveal(item.key)
+      }
+      const missing = wanted ? [...wanted].filter((key) => !(key in injected)) : []
+      if (missing.length > 0) {
+        sendJson(res, 400, { ok: false, error: `这些凭证不存在或没有权限：${missing.join('、')}`, missing })
+        return
       }
       const command = String(body.command ?? '').trim()
       if (!command) { sendJson(res, 400, { ok: false, error: 'command 不能为空' }); return }
@@ -854,6 +1016,12 @@ async function handle (req, res) {
       const cfg = state.config
       await git.ensureRepo(cfg.repoDir, { branch: cfg.branch })
       for (const r of remotes) await git.setRemote(cfg.repoDir, r.name, r.url)
+      // 面板里删掉的远端，本机 git 配置里也要删，否则下次 push 还会推到旧地址
+      for (const name of await git.remotes(cfg.repoDir)) {
+        if (!remotes.some((r) => r.name === name)) {
+          try { await git.removeRemote(cfg.repoDir, name) } catch (err) { console.warn('[dsh-bws] 删除旧远端失败：' + describeFailure(err)) }
+        }
+      }
       sendJson(res, 200, { ok: true, remotes })
       return
     }
@@ -864,8 +1032,8 @@ async function handle (req, res) {
       if (store.isLocked()) { sendJson(res, 423, { ok: false, error: '金库已锁定，请先解锁' }); return }
       const body = await readJsonBody(req).catch(() => ({}))
       const result = await importFromBws(String(body?.group ?? ''))
-      await commitRepo('chore: 从 bws 迁移')
-      sendJson(res, 200, { ok: true, ...result })
+      const warning = await commitChange('chore: 从 bws 迁移')
+      sendJson(res, 200, { ok: true, ...result, ...(warning ? { warning } : {}) })
       return
     }
 
@@ -881,13 +1049,26 @@ async function handle (req, res) {
   }
 }
 
+/** 测试/热重载用：把模块级宿主状态全部复位，允许同一进程重新 apply。 */
+function resetHostState () {
+  try { state.store?.close?.() } catch {}
+  state.store = null
+  state.unlockedAt = null
+  state.config = null
+  state.lastSync = null
+  state.lastError = null
+  lastActivityAt = 0
+  ctxRef = null
+  mountedInProcess = false
+}
+
 /** 首次 apply 时把 /bws 挂到宿主 webServer；重复 apply 直接跳过。 */
 export function apply (ctx, config = {}) {
-  ctxRef = ctx
   if (mountedInProcess) {
     console.warn('[dsh-bws] /bws 路由已在本进程注册过，跳过重复注册')
     return undefined
   }
+  ctxRef = ctx
   mountedInProcess = true
   getStore()
   loadConfig().catch(() => {})
@@ -900,7 +1081,8 @@ export function apply (ctx, config = {}) {
       canAccess,
       workspaceOf,
       resolveWorkspace,
-      exec: execWithEnv
+      exec: execWithEnv,
+      commit: commitChange
     })
     console.log('[dsh-bws] agent 工具已注册: bws_list, bws_run, bws_grant')
   } catch (err) {
@@ -914,19 +1096,17 @@ export function apply (ctx, config = {}) {
   try {
     const dispose = ctx.webServer.register({ kind: 'prefix', path: ROUTE_PREFIX, handler: handle })
     return () => {
-      mountedInProcess = false
       try { stopAutoLock?.() } catch {}
       try { disposeTools?.() } catch {}
       disposeTools = null
-      state.store?.close?.()
-      state.store = null
       if (typeof dispose === 'function') dispose()
+      resetHostState()
     }
   } catch (err) {
     if (/duplicate .* route/i.test(String(err?.message ?? err))) {
       console.warn('[dsh-bws] /bws 已被占用，跳过重复注册')
       try { stopAutoLock?.() } catch {}
-      mountedInProcess = false
+      // 路由属于另一个已挂载的实例；这里不能复位它的 mountedInProcess 或关掉它的 store。
       return undefined
     }
     mountedInProcess = false

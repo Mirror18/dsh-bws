@@ -18,12 +18,12 @@
 
 面板里「创建金库」时会同时写两个 0600 文件：
 
-- `~/.config/dsh-bws/key` —— **解锁密钥本身**（base64 32 字节）。CLI 与服务优先用它，
-  不需要口令，也不用再算 scrypt。
+- `~/.config/dsh-bws/key` —— **解锁凭据**（base64 32 字节；信封库存 KEK，经典库存数据密钥）。
+  CLI 与服务优先用它，不需要口令，也不用再算 scrypt。
 - `~/.config/dsh-bws/passphrase` —— 主口令明文备份，供 `dsh-bws passwd` 等场景使用。
 
 已经建过库的机器：解锁后面板顶部会出现「本机还没保存解锁密钥」的提示，点一下即写入
-（服务端已解锁，导出密钥不需要再输口令）。
+（服务端已解锁，导出解锁凭据不需要再输口令）。
 
 ```bash
 dsh-bws passwd          # 改口令：换钥后 key 文件与 passphrase 文件一起重写
@@ -77,7 +77,7 @@ PGPASS=$(dsh-bws get --raw CITYWALK_PGPASS)
 ```
 
 `--file KEY` 默认写到 `$XDG_RUNTIME_DIR/dsh-bws/<小写键名>`（tmpfs，重启即消失），
-`--file KEY=/某个/路径` 可以指定位置；想留住文件加 `--keep-files`。
+`--file KEY=/某个/路径` 可以指定位置（目标已存在会直接拒绝，避免覆盖你的文件；默认的运行时路径同样独占创建）；想留住文件加 `--keep-files`。
 `--require KEY` 缺键就退出码 4，适合放在 unit 里做快速失败。
 
 ## 例：把 ssh 隧道从 bws 切到本地金库

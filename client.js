@@ -287,7 +287,7 @@ window.__ModuleLoader__.load({
       const [tab, setTab] = React.useState('secrets')
       const [access, setAccess] = React.useState({ status: 'idle', data: null, error: null, busy: false, draft: null, notice: null, newGroup: '' })
       const [sync, setSync] = React.useState({ busy: false, result: null, error: null, gh: '', gitee: '', saving: false })
-      const [passwd, setPasswd] = React.useState({ current: '', next: '', again: '', busy: false, msg: null })
+      const [passwd, setPasswd] = React.useState({ current: '', next: '', again: '', useKeyFile: false, busy: false, msg: null })
       const detailRef = React.useRef(null)
 
       const checkCredentials = React.useCallback(() => {
@@ -403,14 +403,17 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setAuthError(null)
         post('/unlock', { passphrase: pass })
-          .then(() => getJson('/status'))
-          .then((body) => {
-            if (body) setStatus(body)
-            setPass('')
-            return null
-          })
-          .catch(() => null)
-          .finally(() => { bootstrap() })
+          .then(() => { setPass(''); bootstrap() })
+          .catch((err) => setAuthError(String((err && err.message) || err)))
+          .finally(() => setBusy(false))
+      }
+
+      // 首次拉取的清单校验失败后，锁定状态下重新拉取是恢复路径（服务端允许带 pending 的锁定拉取）。
+      const doRecoverManifest = () => {
+        if (busy) return
+        setBusy(true)
+        post('/sync', { direction: 'pull' })
+          .then(() => setAuthError('清单已更新。请重新输入口令解锁；如果仍失败，说明远端仓库仍不可信。'))
           .catch((err) => setAuthError(String((err && err.message) || err)))
           .finally(() => setBusy(false))
       }
@@ -516,6 +519,37 @@ window.__ModuleLoader__.load({
         setAccess((prev) => ({ ...prev, newGroup: '', notice: null, draft: { ...prev.draft, groups: [...prev.draft.groups, { id, title, tier: 'project' }] } }))
       }
 
+      const renameGroup = (groupId) => {
+        const group = access.draft && access.draft.groups.find((item) => item.id === groupId)
+        if (!group) return
+        const title = window.prompt('新的分组显示名（id 不变）', group.title)
+        if (title === null) return
+        const next = title.trim()
+        if (next.length === 0 || next === group.title) return
+        setAccess((prev) => ({
+          ...prev, notice: null,
+          draft: { ...prev.draft, groups: prev.draft.groups.map((item) => (item.id === groupId ? { ...item, title: next } : item)) },
+        }))
+      }
+
+      const removeGroup = (groupId) => {
+        const used = ((vault && vault.counts && vault.counts[groupId]) || (access.data && access.data.counts && access.data.counts[groupId])) || 0
+        if (used > 0) {
+          setAccess((prev) => ({ ...prev, notice: { kind: 'err', text: '分组里还有 ' + used + ' 条凭证，先把它们移到别的分组再删。' } }))
+          return
+        }
+        const group = access.draft && access.draft.groups.find((item) => item.id === groupId)
+        if (!group || !window.confirm('删除分组「' + group.title + '」？保存后生效，远端也会同步删除。')) return
+        setAccess((prev) => {
+          const levels = {}
+          for (const [workspaceId, map] of Object.entries(prev.draft.levels)) {
+            const { [groupId]: _removed, ...rest } = map
+            levels[workspaceId] = rest
+          }
+          return { ...prev, notice: null, draft: { ...prev.draft, levels, groups: prev.draft.groups.filter((item) => item.id !== groupId) } }
+        })
+      }
+
       const saveAccess = () => {
         if (!access.data || !access.draft || access.busy) return
         const grants = []
@@ -528,13 +562,15 @@ window.__ModuleLoader__.load({
         }
         setAccess((prev) => ({ ...prev, busy: true, notice: null }))
         post('/groups/save', { groups: access.draft.groups, grants })
-          .then(() => {
+          .then((body) => {
             const seen = readSeen()
             for (const workspace of access.data.workspaces || []) seen.add(workspace.id)
             writeSeen(seen)
             setAccess((prev) => ({
               ...prev, busy: false, draft: { ...prev.draft, freshIds: [] },
-              notice: { kind: 'ok', text: '已保存：' + access.draft.groups.length + ' 个分组、' + grants.length + ' 条授权' },
+              notice: body && body.warning
+                ? { kind: 'err', text: body.warning }
+                : { kind: 'ok', text: '已保存：' + access.draft.groups.length + ' 个分组、' + grants.length + ' 条授权' },
             }))
             loadVault()
           })
@@ -565,12 +601,12 @@ window.__ModuleLoader__.load({
         setEditor(secret
           ? {
               mode: 'edit', key: secret.key, originalKey: secret.key,
-              value: '', note: secret.note || '', originalNote: secret.note || '',
+              value: '', clearValue: false, note: secret.note || '', originalNote: secret.note || '',
               group: secret.group || 'common', originalGroup: secret.group || 'common',
               busy: false, error: null,
             }
           : {
-              mode: 'create', key: '', originalKey: '', value: '', note: '', originalNote: '',
+              mode: 'create', key: '', originalKey: '', value: '', clearValue: false, note: '', originalNote: '',
               group: groups[0] ? groups[0].id : 'common', originalGroup: '', busy: false, error: null,
             })
       }
@@ -585,17 +621,19 @@ window.__ModuleLoader__.load({
         const request = draft.mode === 'create'
           ? post('/secrets', { key, value: draft.value, group: draft.group, note: draft.note })
           : post('/secret/' + encodeURIComponent(draft.originalKey), {
-              ...(draft.value !== '' ? { value: draft.value } : {}),
+              ...(draft.value !== '' ? { value: draft.value } : (draft.clearValue ? { value: '' } : {})),
               ...(draft.note !== draft.originalNote ? { note: draft.note } : {}),
               ...(draft.group !== draft.originalGroup ? { group: draft.group } : {}),
               ...(key !== draft.originalKey ? { newKey: key } : {}),
             })
         setEditor({ ...draft, busy: true, error: null })
         request
-          .then(() => {
+          .then((payload) => {
             setEditor(null)
             setRevealed(null)
-            setNotice({ kind: 'ok', text: (draft.mode === 'create' ? '已新建 ' : '已更新 ') + key })
+            setNotice(payload && payload.warning
+              ? { kind: 'err', text: payload.warning }
+              : { kind: 'ok', text: (draft.mode === 'create' ? '已新建 ' : '已更新 ') + key })
             loadVault()
           })
           .catch((err) => setEditor((prev) => (prev ? { ...prev, busy: false, error: String((err && err.message) || err) } : prev)))
@@ -606,9 +644,11 @@ window.__ModuleLoader__.load({
         if (!target) return
         setPendingDelete(null)
         post('/secret/' + encodeURIComponent(target.key) + '/delete', {})
-          .then(() => {
+          .then((payload) => {
             setRevealed(null)
-            setNotice({ kind: 'ok', text: '已删除 ' + target.key })
+            setNotice(payload && payload.warning
+              ? { kind: 'err', text: payload.warning }
+              : { kind: 'ok', text: '已删除 ' + target.key })
             loadVault()
           })
           .catch((err) => setNotice({ kind: 'err', text: String((err && err.message) || err) }))
@@ -669,7 +709,14 @@ window.__ModuleLoader__.load({
         if (sync.busy) return
         setSync((prev) => ({ ...prev, busy: true, error: null, result: null }))
         post('/import-bws', { group: sync.importGroup || (groups[0] && groups[0].id) || '' })
-          .then((payload) => { setSync((prev) => ({ ...prev, busy: false, result: { kind: 'import', ...payload } })); loadVault() })
+          .then((payload) => {
+            setSync((prev) => ({
+              ...prev, busy: false,
+              error: payload && payload.warning ? payload.warning : null,
+              result: { kind: 'import', ...payload },
+            }))
+            loadVault()
+          })
           .catch((err) => setSync((prev) => ({ ...prev, busy: false, error: String((err && err.message) || err) })))
       }
 
@@ -756,6 +803,9 @@ window.__ModuleLoader__.load({
                   )
                 : null,
               authError ? h('div', { className: 'bwsx-notice', 'data-kind': 'err' }, authError) : null,
+              !isSetup && authError && /清单/.test(String(authError))
+                ? h('button', { type: 'button', className: 'bwsx-btn', disabled: busy, onClick: doRecoverManifest }, '重新拉取远端清单')
+                : null,
               h('div', { className: 'bwsx-card-foot' },
                 h('button', {
                   type: 'button', className: 'bwsx-btn', 'data-tone': 'primary',
@@ -905,12 +955,21 @@ window.__ModuleLoader__.load({
                 group.title + (group.tier === 'shared' ? '（通用层）' : '（项目层）')))),
           ),
           h('label', { className: 'bwsx-field' },
-            h('span', null, draft.mode === 'create' ? '值' : '新值（留空表示不改）'),
+            h('span', null, draft.mode === 'create' ? '值' : '新值（留空表示不改；要清空请点「清空值」）'),
             h('textarea', {
               value: draft.value,
               placeholder: draft.mode === 'edit' ? '留空 = 保持原值' : '',
-              onChange: (event) => setEditor({ ...draft, value: event.target.value }),
+              onChange: (event) => setEditor({ ...draft, value: event.target.value, clearValue: false }),
             }),
+            draft.mode === 'edit'
+              ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '4px' } },
+                  h('button', {
+                    type: 'button', className: 'bwsx-btn', disabled: draft.busy,
+                    onClick: () => setEditor({ ...draft, value: '', clearValue: true }),
+                  }, '清空值'),
+                  draft.clearValue ? h('span', { className: 'bwsx-hint' }, '保存后这条凭证的值会变成空字符串（不是删除）') : null,
+                )
+              : null,
           ),
           h('label', { className: 'bwsx-field' },
             h('span', null, '备注（建议首行：type=env|pem|json… consumer=谁在用）'),
@@ -999,6 +1058,16 @@ window.__ModuleLoader__.load({
               h('option', { value: 'shared' }, '通用层 · 全员可读写'),
               h('option', { value: 'project' }, '项目层 · 按工作区授权'),
             ),
+            h('button', {
+              type: 'button', className: 'bwsx-btn', style: { padding: '2px 8px' },
+              title: '只改显示名，id 不变（授权按 id 生效）',
+              onClick: () => renameGroup(group.id),
+            }, '改名'),
+            h('button', {
+              type: 'button', className: 'bwsx-btn', 'data-tone': 'danger', style: { padding: '2px 8px' },
+              title: '先把组内凭证移到别的分组再删',
+              onClick: () => removeGroup(group.id),
+            }, '删除'),
           ),
         ))
 
@@ -1034,12 +1103,28 @@ window.__ModuleLoader__.load({
 
       const doChangePassphrase = () => {
         if (passwd.busy) return
+        if (!passwd.useKeyFile && passwd.current.length === 0) {
+          setPasswd((p) => ({ ...p, msg: { kind: 'err', text: '请输入当前口令，或勾选「用本机钥匙文件改口令」' } }))
+          return
+        }
         if (passwd.next.length < 8) { setPasswd((p) => ({ ...p, msg: { kind: 'err', text: '新口令至少 8 个字符' } })); return }
         if (passwd.next !== passwd.again) { setPasswd((p) => ({ ...p, msg: { kind: 'err', text: '两次输入不一致' } })); return }
         setPasswd((p) => ({ ...p, busy: true, msg: null }))
-        post('/passwd', { current: passwd.current, next: passwd.next })
-          .then((body) => {
-            setPasswd({ current: '', next: '', again: '', busy: false, msg: { kind: 'ok', text: `已换钥：${body.rotated} 条密文重新加密；本机口令文件已更新。记得推送。` } })
+        const request = passwd.useKeyFile
+          ? { useKeyFile: true, next: passwd.next }
+          : { current: passwd.current, next: passwd.next }
+        post('/passwd', request)
+          .then((payload) => {
+            setPasswd({
+              current: '', next: '', again: '', useKeyFile: false, busy: false,
+              msg: {
+                kind: 'ok',
+                text: (payload.rotated === 0
+                  ? '已换口令：只重新包裹金库密钥，密文未改；本机口令与钥匙文件已更新。记得推送；其它机器解锁状态下拉取，然后用新口令解锁即可。'
+                  : `已换钥：${payload.rotated} 条密文重新加密；本机口令与钥匙文件已更新。记得推送；其它机器本地盐已过期，需重建本地金库后再拉取。`)
+                  + (payload.warning ? ' ' + payload.warning : ''),
+              },
+            })
             setPass('')
             setPass2('')
           })
@@ -1107,10 +1192,21 @@ window.__ModuleLoader__.load({
           '冲突处理：同一台机器 last-write-wins（按 revision）；两台机器改同一条时拉取会报冲突并保留本地版本，需要人工择一。'),
         h('div', { className: 'bwsx-ah', style: { marginTop: '10px' } }, h('b', null, '主口令')),
         h('div', { className: 'bwsx-hint' },
-          '改口令会重新封装全部密文（约每千条约一秒），写完立即生效；其它机器拉取后用新口令解锁，旧口令失效。'),
+          '信封库换口令只重新包裹金库密钥（密文不动），其它机器 pull 后用新口令解锁；经典库会逐条重加密，其它机器需重建本地金库后再拉取。旧口令都立即失效。'),
         h('label', { className: 'bwsx-field' },
           h('span', null, '当前口令'),
-          h('input', { type: 'password', value: passwd.current, onChange: (event) => setPasswd((p) => ({ ...p, current: event.target.value })) }),
+          h('input', {
+            type: 'password', value: passwd.current, disabled: passwd.useKeyFile,
+            placeholder: passwd.useKeyFile ? '已改用本机钥匙文件' : '',
+            onChange: (event) => setPasswd((p) => ({ ...p, current: event.target.value })),
+          }),
+        ),
+        h('label', { className: 'bwsx-field', style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } },
+          h('input', {
+            type: 'checkbox', checked: !!passwd.useKeyFile,
+            onChange: (event) => setPasswd((p) => ({ ...p, useKeyFile: event.target.checked })),
+          }),
+          h('span', null, '用本机钥匙文件改口令（不用输当前口令；面板解锁时会自动保存钥匙文件）'),
         ),
         h('label', { className: 'bwsx-field' },
           h('span', null, '新口令（≥ 8 字符）'),
