@@ -7,3 +7,6 @@ vault.db-*
 *.enc
 key
 passphrase
+
+# 沙盒（模拟新机体验，含临时金库/明文测试数据），绝不入库
+.sandbox/

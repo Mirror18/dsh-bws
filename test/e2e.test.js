@@ -103,6 +103,23 @@ test('单机闭环：初始化 → 分组 → 增删改查 → 改口令 → 钥
         assert.equal(res.json.success, true, res.text)
         assert.equal(res.json.stdout, 'common-secret')
 
+        // 面板超时要能被请求指定：0.4.1 之前这里硬编码 120000，
+        // 面板上跑一条卡住的命令只能干等两分钟（沙盒 drive10 实测 120s）。
+        const t0 = Date.now()
+        res = await panel.request('POST', '/bws/run', {
+          keys: ['COMMON_TOKEN'], command: 'sleep 30', timeoutMs: 1200
+        })
+        const elapsed = Date.now() - t0
+        assert.equal(res.status, 200, res.text)
+        assert.equal(res.json.timedOut, true, res.text)
+        assert.equal(res.json.success, false)
+        assert.equal(res.json.timeoutMs, 1200)
+        assert.ok(elapsed < 8000, `超时应当很快返回，实际 ${elapsed}ms`)
+
+        // 超时值有区间限制（1s–120s）
+        res = await panel.request('POST', '/bws/run', { keys: ['COMMON_TOKEN'], command: 'true', timeoutMs: 50 })
+        assert.equal(res.json.timeoutMs, 1000, '低于下限要夹到 1s')
+
         res = await panel.request('GET', '/bws/vault')
         assert.equal(res.json.total, 2)
         assert.equal(res.json.counts.app, 1)
@@ -221,8 +238,27 @@ test('Agent 工具闭环：未授权不可见/不可跑，授权后可列可跑�
         assert.equal(out.ok, false, '请求了不存在的键名必须报错，不能静默忽略')
         assert.match(String(out.error), /NOPE/)
 
+        // 授权是管理员动作：ws-alpha 自己对这个分组没有 write，直接用工具授权必须被拒。
+        // （0.4 之前这里什么都不检查，任何会话都能给自己挂上项目层分组再读明文。）
         out = await grant.execute({ workspace: 'ws-alpha', group: 'app', level: 'read' }, alpha)
-        assert.equal(out.ok, true, JSON.stringify(out))
+        assert.equal(out.ok, false, '没有 write 权限的工作区不能修改授权：' + JSON.stringify(out))
+        assert.match(String(out.error), /没有 write 权限|管理员/)
+
+        out = await list.execute({}, alpha)
+        assert.deepEqual(out.secrets.map((s) => s.key), ['SHARED_TOKEN'], '被拒绝的授权不能生效')
+
+        out = await run.execute({ command: 'true', keys: ['APP_TOKEN'] }, alpha)
+        assert.equal(out.ok, false, '自我提权失败后仍然读不到项目层')
+
+        // 由人（面板）把 app 分组授给 ws-alpha 后再走工具校验。
+        const saved = await panel.request('POST', '/bws/groups/save', {
+          groups: [
+            { id: 'app', title: '应用密钥', tier: 'project' },
+            { id: 'common', title: '通用', tier: 'shared' }
+          ],
+          grants: [{ workspace: 'ws-alpha', group: 'app', level: 'read' }]
+        })
+        assert.equal(saved.status, 200, saved.text)
 
         out = await list.execute({}, alpha)
         assert.deepEqual(out.secrets.map((s) => s.key).sort(), ['APP_TOKEN', 'SHARED_TOKEN'])
@@ -234,8 +270,36 @@ test('Agent 工具闭环：未授权不可见/不可跑，授权后可列可跑�
         out = await run.execute({ command: 'true', keys: ['APP_TOKEN'] }, beta)
         assert.equal(out.ok, false, '授权只对 ws-alpha 生效')
 
+        // 只有 read 的工作区不能给别人写授权（read < write）。
+        out = await grant.execute({ workspace: 'ws-beta', group: 'app', level: 'write' }, alpha)
+        assert.equal(out.ok, false, 'read 级别不能修改授权：' + JSON.stringify(out))
+
+        // 拿到 write 之后才能授权，且仍然不能给自己提权。
+        await panel.request('POST', '/bws/groups/save', {
+          groups: [
+            { id: 'app', title: '应用密钥', tier: 'project' },
+            { id: 'common', title: '通用', tier: 'shared' }
+          ],
+          grants: [{ workspace: 'ws-alpha', group: 'app', level: 'write' }]
+        })
+        out = await grant.execute({ workspace: 'ws-beta', group: 'app', level: 'read' }, alpha)
+        assert.equal(out.ok, true, '有 write 权限的工作区可以把 read 授出去：' + JSON.stringify(out))
+
+        out = await list.execute({}, beta)
+        assert.deepEqual(out.secrets.map((s) => s.key).sort(), ['APP_TOKEN', 'SHARED_TOKEN'])
+
+        out = await run.execute({ command: 'true', keys: ['APP_TOKEN'] }, beta)
+        assert.equal(out.ok, true, '被授权后 ws-beta 能读项目层')
+
         const grants = await readJson(join(host.repoDir, 'meta', 'grants.json'))
-        assert.deepEqual(grants, [{ workspace: 'ws-alpha', group: 'app', level: 'read' }])
+        // ws-alpha 自己拿到 write 之后又把 read 授给了 ws-beta，两条都在。
+        assert.deepEqual(
+          grants.slice().sort((a, b) => a.workspace.localeCompare(b.workspace)),
+          [
+            { workspace: 'ws-alpha', group: 'app', level: 'write' },
+            { workspace: 'ws-beta', group: 'app', level: 'read' }
+          ]
+        )
         assert.equal(await git(host.repoDir, 'status', '--porcelain'), '')
       } finally {
         await panel.close()

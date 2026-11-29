@@ -114,12 +114,24 @@ DSH_BWS_PASSPHRASE='...' dsh-bws run -- ./script.sh
 
 > 三者都不完美：B/C 都让口令以某种形式落到磁盘或进程环境。要彻底消除，需要 TPM/systemd-creds 或一台常驻的解锁守护进程——本插件暂未实现。
 
+**大对象（PEM 证书链、大型 JSON）不要当环境变量注入**：单个环境变量上限 128KB
+（Linux `MAX_ARG_STRLEN`）。这类值请用 `--file KEY` 落成 0600 临时文件，把路径交给消费者：
+
+```bash
+ExecStart=… dsh-bws run --file SSH_ID_ED25519 -- ssh -i "$DSH_BWS_FILE_SSH_ID_ED25519" host
+```
+
+键名也不要用系统变量（`PATH`/`LD_PRELOAD`/`NODE_OPTIONS`/`BASH_ENV`…）：写入时会被拒绝，
+因为注入后它们会改掉子进程的加载行为。
+
 ## 6. 第二台机器（甲方案：搬钥匙文件）
 
 新机器**零输入**接入，前提是拿到旧机器的钥匙文件 `~/.config/dsh-bws/key`：
 
 1. 装插件 → 重启 dsh-web（此时还没有金库）。
-2. 面板里建库（口令随便设，只是占位）→ 「同步」页填远端 → **拉取**。首次拉取会自动改用远端的盐并锁定。
+2. 面板里建库（口令随便设，只是占位）→ 「同步」页填远端 → **拉取**。首次拉取会自动改用远端的盐并锁定，
+   同时把建占位库时写下的那个口令文件**删掉**（它已经不可能正确，留着只会让服务一直「口令不正确」）。
+   第 4 步用远端口令解锁成功后，本机会自动把该口令补写回去，`--passphrase-file` / systemd 立刻可用。
 3. 搬钥匙：
    ```bash
    # 旧机器
@@ -129,6 +141,9 @@ DSH_BWS_PASSPHRASE='...' dsh-bws run -- ./script.sh
    ```
    （等价于直接 `scp ~/.config/dsh-bws/key 新机器:...`，格式都是 base64 的 32 字节 + 0600。）
 4. 刷新面板 → 口令门多出「用本机钥匙解锁」，点一下即可。CLI 与 systemd 服务此后不需要口令。
+
+   > 不搬钥匙也行：第 2 步拉取后直接**用远端口令解锁一次**即可。解锁会把钥匙文件与口令文件
+   > 都写成可用的值；只有「拉取后一直不重写口令文件」这种情况，旧服务才会拿占位口令反复失败。
 
 `key import` 会先验证这把钥匙能不能打开本机金库（对不上直接 exit 3，不会写坏文件）。
 
@@ -157,6 +172,10 @@ dsh-bws upgrade-envelope      # 或面板里调 POST /bws/upgrade-envelope {pass
 重新拉取一次**（它们手里只有旧的数据密钥，无法验证新仓库的清单），再用同一口令解锁。
 
 **轮换密钥：** 直接改值即可；git 历史里的旧密文抹不掉，真正作废要轮换上游（重新签发 token / 换数据库密码）。
+
+**远端 URL 不要内嵌凭据：** `https://user:token@github.com/...` 这种写法会被自动剥掉 userinfo 再保存
+（`config.json` 与 `<repo>/.git/config` 都不会留明文 token），升级前存下的旧值会在下次启动时自动迁移。
+认证请用本机 git 凭据：`gh auth setup-git` 或 credential helper 或 SSH key。
 
 ## 7. 自检清单
 

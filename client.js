@@ -603,6 +603,8 @@ window.__ModuleLoader__.load({
               mode: 'edit', key: secret.key, originalKey: secret.key,
               value: '', clearValue: false, note: secret.note || '', originalNote: secret.note || '',
               group: secret.group || 'common', originalGroup: secret.group || 'common',
+              // 带上打开编辑框时的 revision：别人先改过就 409，而不是无声覆盖。
+              revision: secret.revision,
               busy: false, error: null,
             }
           : {
@@ -625,6 +627,7 @@ window.__ModuleLoader__.load({
               ...(draft.note !== draft.originalNote ? { note: draft.note } : {}),
               ...(draft.group !== draft.originalGroup ? { group: draft.group } : {}),
               ...(key !== draft.originalKey ? { newKey: key } : {}),
+              ...(Number.isFinite(draft.revision) ? { ifRevision: draft.revision } : {}),
             })
         setEditor({ ...draft, busy: true, error: null })
         request
@@ -1189,7 +1192,7 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'bwsx-hint' }, '上次同步：' + new Date(status.lastSync.at).toLocaleString('zh-CN', { hour12: false }))
           : h('div', { className: 'bwsx-hint' }, '还没有同步过。'),
         h('div', { className: 'bwsx-hint' },
-          '冲突处理：同一台机器 last-write-wins（按 revision）；两台机器改同一条时拉取会报冲突并保留本地版本，需要人工择一。'),
+          '冲突处理：面板编辑会带上打开时的 revision，别人先改过就提示刷新（不会无声覆盖）；脚本/CLI 写入仍是 last-write-wins。两台机器改同一条时拉取会报冲突并保留本地版本，需要人工择一。'),
         h('div', { className: 'bwsx-ah', style: { marginTop: '10px' } }, h('b', null, '主口令')),
         h('div', { className: 'bwsx-hint' },
           '信封库换口令只重新包裹金库密钥（密文不动），其它机器 pull 后用新口令解锁；经典库会逐条重加密，其它机器需重建本地金库后再拉取。旧口令都立即失效。'),

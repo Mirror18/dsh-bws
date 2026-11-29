@@ -9,8 +9,8 @@
  *
  * @module dsh-bws
  */
-import { execFile } from 'node:child_process'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { execFile, execFileSync } from 'node:child_process'
+import { mkdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -19,6 +19,8 @@ import { deriveKey, newSalt, KDF_DEFAULTS, open as openBlobForCheck } from './li
 import * as git from './lib/sync.js'
 import { registerTools } from './lib/tools.js'
 import { SKILL_TEXT } from './lib/skill.js'
+import { runDetached, partitionInjectable, checkEnvBudget, describeSpawnError } from './lib/exec.js'
+import { isReservedEnvKey, reservedKeyMessage } from './lib/envkeys.js'
 
 /** Cordis plugin name. */
 export const name = 'dsh-bws'
@@ -139,7 +141,10 @@ function sendJson (res, code, payload) {
   const body = JSON.stringify(payload)
   res.writeHead(code, {
     'content-type': 'application/json; charset=utf-8',
+    // 金库响应（尤其是 reveal 的明文）不能被任何中间层缓存：no-store 给现代客户端，
+    // pragma 给还在看它的老代理。
     'cache-control': 'no-store',
+    pragma: 'no-cache',
     'content-length': Buffer.byteLength(body)
   })
   res.end(body)
@@ -151,14 +156,37 @@ function hostIsLoopback (req) {
   return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === ''
 }
 
+/** 请求体超限的专用错误：路由层据此回 413，而不是笼统的 400。 */
+class BodyTooLargeError extends Error {
+  constructor (limit) {
+    super('请求体过大')
+    this.name = 'BodyTooLargeError'
+    this.limit = limit
+  }
+}
+
+/**
+ * 读完请求体并解析 JSON。
+ *
+ * 超限时必须**把剩余字节读完再报错**（drain）：直接 throw 会让未读的 body 留在 socket 里，
+ * keep-alive 的下一个请求会从这段残留字节开始解析，表现为莫名其妙的 ECONNRESET
+ * 或解析错位（0.4.1 之前就踩过，见 drive7 的复现）。
+ */
 async function readJsonBody (req, limit = 8 * 1024 * 1024) {
   const chunks = []
   let size = 0
+  let overflow = false
   for await (const chunk of req) {
     size += chunk.length
-    if (size > limit) throw new Error('请求体过大')
+    if (size > limit) {
+      // 继续消费但不保留：丢掉超限的部分，保证连接能干净地走到下一个请求。
+      overflow = true
+      continue
+    }
     chunks.push(chunk)
+    if (overflow) continue
   }
+  if (overflow) throw new BodyTooLargeError(limit)
   if (chunks.length === 0) return {}
   const text = Buffer.concat(chunks).toString('utf8').trim()
   if (!text) return {}
@@ -193,14 +221,37 @@ function getStore () {
 }
 
 async function loadConfig () {
+  let raw = null
   try {
-    const raw = JSON.parse(await readFile(configPath(), 'utf8'))
-    state.config = { version: CONFIG_VERSION, repoDir: defaultRepoPath(), branch: 'main', remotes: [], autoSync: true, autoLockMinutes: 15, ...raw }
+    raw = JSON.parse(await readFile(configPath(), 'utf8'))
   } catch {
-    state.config = { version: CONFIG_VERSION, repoDir: defaultRepoPath(), branch: 'main', remotes: [], autoSync: true, autoLockMinutes: 15 }
+    raw = null
   }
+  state.config = { version: CONFIG_VERSION, repoDir: defaultRepoPath(), branch: 'main', remotes: [], autoSync: true, autoLockMinutes: 15, ...(raw ?? {}) }
+
+  // 迁移：0.4 之前保存的远端 URL 可能内嵌了 user:token。这里就地清洗并回写，
+  // 免得旧机器升级后 config.json / .git/config 里继续躺着明文令牌。
+  const cleaned = sanitizeConfigRemotes(state.config.remotes)
+  if (cleaned.changed) {
+    state.config = { ...state.config, remotes: cleaned.remotes }
+    console.warn('[dsh-bws] 远端 URL 里检测到内嵌凭据，已移除（认证请走本机 git 凭据）')
+    saveConfig({ remotes: cleaned.remotes }).catch(() => {})
+  }
+
   if (!state.lastSync && state.config.lastSync) state.lastSync = state.config.lastSync
   return state.config
+}
+
+/** 把配置里的远端 URL 逐个清洗；返回是否有改动。 */
+function sanitizeConfigRemotes (remotes) {
+  let changed = false
+  const out = (Array.isArray(remotes) ? remotes : []).map((r) => {
+    if (!r || typeof r.url !== 'string') return r
+    const safe = git.sanitizeRemoteUrl(r.url)
+    if (safe.stripped) changed = true
+    return safe.stripped ? { ...r, url: safe.url } : r
+  })
+  return { remotes: out, changed }
 }
 
 async function saveConfig (patch = {}) {
@@ -209,6 +260,29 @@ async function saveConfig (patch = {}) {
   await mkdir(dirname(configPath()), { recursive: true, mode: 0o700 })
   await writeFile(configPath(), JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
   return next
+}
+
+/**
+ * 启动时修一次 .git/config 里的远端 URL：旧版本的 setRemote 会原样写入带凭据的地址。
+ * 失败只警告——不能因为一次清理失败就把插件挂掉。
+ */
+async function healGitRemoteCredentials () {
+  const cfg = state.config ?? await loadConfig()
+  const repoDir = cfg.repoDir
+  if (!repoDir) return
+  try {
+    for (const name of await git.remotes(repoDir)) {
+      const url = await git.remoteUrl(repoDir, name)
+      if (!url) continue
+      const safe = git.sanitizeRemoteUrl(url)
+      if (safe.stripped) {
+        await git.setRemote(repoDir, name, safe.url)
+        console.warn(`[dsh-bws] 远端 ${name} 的 URL 里内嵌了凭据，已替换为 ${safe.url}（认证请走本机 git 凭据）`)
+      }
+    }
+  } catch (err) {
+    console.warn('[dsh-bws] 清理 git 远端凭据失败：' + describeFailure(err))
+  }
 }
 
 // ---------------------------------------------------------------- 空闲自动锁定
@@ -245,7 +319,9 @@ export const __testing = {
   state,
   lastActivityAt: () => lastActivityAt,
   setLastActivityAt (value) { lastActivityAt = Number(value) || 0 },
-  tickAutoLock
+  tickAutoLock,
+  // 面板「试运行」关掉 shell 时走这条；以前从没被测过。
+  runExecFile
 }
 
 // ---------------------------------------------------------------- 仓库读写
@@ -265,13 +341,32 @@ async function commitRepo (message) {
 }
 
 /**
+ * 仓库写操作串行化。
+ *
+ * 多个工作区的会话（或多个面板标签）同时落库时，`git commit` 会去抢
+ * `.git/refs/heads/<branch>.lock`，并发下直接报
+ * 「cannot lock ref 'HEAD': is at … but expected …」——数据本身是安全的（先写 sqlite），
+ * 但每次并发都会在面板上冒一条吓人的 warning，而且后一次提交可能把前一次导出的快照
+ * 一起吞掉。这里用一条 promise 链把它们排成一队。
+ */
+let repoQueue = Promise.resolve()
+function serializeRepoWork (fn) {
+  const run = repoQueue.then(fn, fn)
+  // 无论成功失败都让队列继续，不要把整条链吊死在一个异常上。
+  repoQueue = run.then(() => undefined, () => undefined)
+  return run
+}
+
+/**
  * 落库之后再导出 + 提交仓库。仓库失败不回滚本地数据（那会让用户以为没保存），
  * 而是返回一条 warning 让面板显示；真正的数据问题仍由调用方决定。
  */
 async function commitChange (message) {
   try {
-    await exportRepo()
-    await commitRepo(message)
+    await serializeRepoWork(async () => {
+      await exportRepo()
+      await commitRepo(message)
+    })
     return null
   } catch (err) {
     state.lastError = describeFailure(err)
@@ -289,11 +384,18 @@ async function rememberLastSync (value) {
 
 async function syncPush () {
   const cfg = state.config ?? await loadConfig()
-  await exportRepo()
-  const commit = await commitRepo(`chore: sync ${new Date().toISOString()}`)
+  // 与 commitChange 共用同一条队列：否则「面板刚保存一条」和「点推送」并发时
+  // 两边会抢 .git 的 ref lock。
+  const { commit, push } = await serializeRepoWork(async () => {
+    await exportRepo()
+    const c = await commitRepo(`chore: sync ${new Date().toISOString()}`)
+    const names = (cfg.remotes ?? []).map((r) => r.name)
+    if (names.length === 0) return { commit: c, push: { results: [] } }
+    const p = await git.pushAll(cfg.repoDir, names, cfg.branch)
+    return { commit: c, push: p }
+  })
   const names = (cfg.remotes ?? []).map((r) => r.name)
-  if (names.length === 0) return { ok: true, commit, push: { results: [] }, remotes: [] }
-  const push = await git.pushAll(cfg.repoDir, names, cfg.branch)
+  if (names.length === 0) return { ok: true, commit, push, remotes: [] }
   await rememberLastSync({ at: nowIso(), push })
   return { ok: push.results.every((r) => r.ok), commit, push }
 }
@@ -331,9 +433,50 @@ async function syncPull () {
     }
   }
   // 新机器用远端的盐重设了 KDF：内存里那把密钥已经对不上，必须重新解锁。
-  if (imported?.relock) getStore().lock()
+  if (imported?.relock) {
+    getStore().lock()
+    // 本机口令文件此刻大概率还是「建占位库时随手设的那个口令」，用它解锁只会一直
+    // 「口令不正确」。留一个已知失效的口令文件比没有更糟：systemd/CLI 会静默失败。
+    // 这里直接清掉，DEPLOY §6 也据此提示「解锁一次即可重新写入」。
+    const cleared = await clearStalePassphraseFile()
+    const refreshed = await refreshKeyFileIfUsable()
+    imported.passphraseFileCleared = cleared
+    imported.keyFileRefreshed = refreshed
+  }
   await rememberLastSync({ at: nowIso(), pull, imported })
   return { ok: pull.results.every((r) => r.ok), pull, imported, relock: Boolean(imported?.relock) }
+}
+
+/** 删掉本机口令文件（值已经不可能正确时）。返回是否真的删了。 */
+async function clearStalePassphraseFile () {
+  try {
+    const file = passphraseFile()
+    const existed = await readPassphraseFile()
+    if (existed === null) return false
+    await unlink(file)
+    return true
+  } catch (err) {
+    console.warn('[dsh-bws] 清理失效的口令文件失败：' + describeFailure(err))
+    return false
+  }
+}
+
+/**
+ * 采纳远端 KDF 后，本机钥匙文件如果还能开新库就留着（信封库跨机同口令的场景），
+ * 开着不动；打不开就删掉，避免 CLI 用一把废钥匙静默失败。
+ */
+async function refreshKeyFileIfUsable () {
+  try {
+    const file = keyFile()
+    const raw = await readKeyFile()
+    if (!raw) return false
+    if (getStore().checkKey(raw) === true) return false
+    await unlink(file)
+    return true
+  } catch (err) {
+    console.warn('[dsh-bws] 检查本机钥匙文件失败：' + describeFailure(err))
+    return false
+  }
 }
 
 // ---------------------------------------------------------------- bws 迁移（一次性）
@@ -427,9 +570,15 @@ function levelRank (level) {
 
 function groupById (id) { return getStore().groups().find((g) => g.id === id) ?? null }
 
-/** 工作区对某分组的最终权限：shared 默认全员可读写；project 默认只有被授权者。 */
+/**
+ * 工作区对某分组的最终权限：shared 默认全员可读写；project 默认只有被授权者。
+ *
+ * `workspace` 为 null/空（调用方身份解析不出来）时一律拒绝，连通用层也不给：
+ * 「所有工作区可读写」的前提是「你确实是一个工作区」。
+ */
 function canAccess (workspace, group, want = 'read') {
   if (!group) return false
+  if (!workspace) return false
   const store = getStore()
   const grant = store.grants().find((g) => g.workspace === workspace && g.group === group.id)
   let level = grant ? grant.level : (group.tier === 'shared' ? 'write' : 'none')
@@ -438,46 +587,179 @@ function canAccess (workspace, group, want = 'read') {
 }
 
 /**
- * 从工具调用上下文解析调用方工作区 id（解析不出来就是空串：只能看通用层）。
+ * 从工具调用上下文解析调用方工作区 id。
+ *
+ * 解析不出来时返回 **null**（不是空串）：调用方身份未知就该按「无授权」处理，
+ * 而不是退化成一个匿名身份去拿通用层。通用层虽然对「所有工作区」可读写，但
+ * 一个连工作区都认不出来的会话并不是「某个工作区」——0.4 之前的空串退化会让
+ * 任何沙盒外的会话读到全部通用层 token。
+ *
  * `resolveByPath` 是 async 且只做 realpath 精确匹配，所以再补一层「最长路径前缀」兜底，
  * 让在子目录里启动的会话也能归到它的工作区。
  */
+/** realpath 一次；路径不存在/无权限时退回原值（工作区目录被删也要能识别）。 */
+async function realOrRaw (p) {
+  try { return await realpath(p) } catch { return p }
+}
+
 async function workspaceOf (exec) {
   try {
     const cwd = exec?.agent?.session?.header?.cwd
-    if (!cwd) return ''
+    if (!cwd) return null
     const registry = ctxRef?.get?.('workspaceRegistry')
     let found = null
     try { found = await registry?.resolveByPath?.(cwd) } catch { found = null }
     if (found?.id) return found.id
+
+    // 符号链接兜底：日常里 /home/me/proj → /mnt/data/proj 很常见，
+    // 注册表存的是真实路径、会话 cwd 是链接路径（或反过来）时，纯字符串比较认不出来。
+    const realCwd = await realOrRaw(cwd)
+    try { found = await registry?.resolveByPath?.(realCwd) } catch { found = null }
+    if (found?.id) return found.id
+
     const list = registry?.list?.() ?? []
+    const cwds = cwd === realCwd ? [cwd] : [cwd, realCwd]
     let best = null
+    let bestLen = -1
     for (const w of list) {
-      const path = String(w?.path ?? '')
-      if (!path) continue
-      if (cwd === path) { best = w; break }
-      if (cwd.startsWith(path + '/') && (!best || path.length > String(best.path).length)) best = w
+      const wsPath = String(w?.path ?? '')
+      if (!wsPath) continue
+      const wsReal = await realOrRaw(wsPath)
+      const wsPaths = wsReal === wsPath ? [wsPath] : [wsPath, wsReal]
+      for (const p of wsPaths) {
+        for (const c of cwds) {
+          // 只按「整段路径」比较：`/x/app` 不能吃掉 `/x/app-extra`。
+          if (c === p || c.startsWith(p + '/')) {
+            if (p.length > bestLen) { best = w; bestLen = p.length }
+          }
+        }
+      }
     }
-    return best?.id ?? ''
+    return best?.id ?? null
   } catch {
-    return ''
+    return null
   }
 }
 
-/** 把凭证注入子进程后执行一条命令。 */
-function execWithEnv (command, env, { timeoutMs = 30000 } = {}) {
+/**
+ * 把凭证注入子进程后执行一条命令。
+ *
+ * 体积预检 + 进程组清理都在 lib/exec.js：早期这里直接用 execFile，一条 128KB 的
+ * 凭证会让 spawn 同步抛 E2BIG（连 JSON 都拼不出来），超时后命令 fork 的进程
+ * 还会带着凭证继续跑。
+ */
+async function execWithEnv (command, env, { timeoutMs = 30000, maxBytes = 100000 } = {}) {
+  const { injectable, reserved } = partitionInjectable(env)
+  const result = await runDetached(command, injectable, { timeoutMs, maxBytes })
+  return {
+    exitCode: result.exitCode === null ? 1 : result.exitCode,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    timedOut: result.timedOut,
+    error: result.error,
+    injectable,
+    reserved
+  }
+}
+
+/** 收集某个 pid 的全部后代（含自身），用 ps --ppid 递归。 */
+function collectDescendants (pid) {
+  const seen = new Set()
+  const queue = [pid]
+  while (queue.length) {
+    const cur = queue.shift()
+    if (seen.has(cur)) continue
+    seen.add(cur)
+    try {
+      const out = execFileSync('ps', ['-o', 'pid=', '--ppid', String(cur)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      for (const line of out.split('\n')) {
+        const p = Number(line.trim())
+        if (Number.isInteger(p) && p > 0 && !seen.has(p)) queue.push(p)
+      }
+    } catch {
+      // ps 不可用时只能靠自己这一步，不阻塞主流程。
+      break
+    }
+  }
+  return [...seen]
+}
+
+/** `shell: false` 那条路径：外层不经过 shell，命令行交给 `sh -c` 做词法解析。 */
+async function runExecFile (command, env, { timeoutMs = 120000, maxBytes = 100000 } = {}) {
+  // 不按空格切分：`sh -c 'echo "a b"'` 会被切坏（引号散架成多个参数）。
+  // 交给 `sh -c` 再做一次词法解析，与用户写命令行时的预期一致；
+  // 区别只在于外层这次调用本身不经过 shell，命令名不会被展开/别名。
+  const line = String(command ?? '').trim()
+  if (!line) {
+    return { exitCode: null, stdout: '', stderr: '', timedOut: false, error: 'command 不能为空', truncated: false }
+  }
+  const program = '/bin/sh'
+  const parts = ['-c', line]
+  const budget = checkEnvBudget(env)
+  if (!budget.ok) {
+    return { exitCode: null, stdout: '', stderr: '', timedOut: false, error: budget.error, truncated: false }
+  }
   return new Promise((resolvePromise) => {
-    execFile('bash', ['-c', command], {
-      env: { ...process.env, ...env },
-      timeout: timeoutMs,
-      maxBuffer: 4 * 1024 * 1024
-    }, (err, stdout, stderr) => {
-      resolvePromise({
-        exitCode: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
-        stdout: String(stdout ?? '').slice(0, 100000),
-        stderr: String(stderr ?? '').slice(0, 100000)
+    let child
+    let settled = false
+    let timedOutFlag = false
+    let graceTimer = null
+    const done = (payload) => {
+      if (settled) return
+      settled = true
+      clearTimeout(graceTimer)
+      resolvePromise(payload)
+    }
+    /**
+     * 收掉整棵树。先试进程组（`kill(-pid)`），失败再按 pid 递归清理。
+     *
+     * 为什么要兜底：容器/PID 命名空间里 `detached: true` 有时拿不到独立进程组
+     * （沙盒实测 pgid 仍是父进程的组，`kill(-pid)` 直接 ESRCH），那时只靠进程组
+     * 会留下带凭证的孙进程。递归 ps 慢但可靠。
+     */
+    const signalTree = (sig) => {
+      if (!child?.pid) return
+      let groupOk = false
+      try { process.kill(-child.pid, sig); groupOk = true } catch {}
+      if (groupOk) return
+      for (const p of collectDescendants(child.pid).reverse()) {
+        try { process.kill(p, sig) } catch {}
+      }
+    }
+    try {
+      child = execFile(program, parts, {
+        env: { ...process.env, ...env },
+        // 超时交给我们自己处理：execFile 的 timeout 只打直接子进程，
+        // 而且它的 SIGKILL 与我们的进程组清理会互相抢（同一 pid 被回收后再 kill 会误伤）。
+        timeout: 0,
+        maxBuffer: maxBytes * 4,
+        detached: true
+      }, (err, stdout, stderr) => {
+        // err.killed 由我们主动置位，见下面定时器；这里只负责收敛结果。
+        const timedOut = Boolean(timedOutFlag)
+        done({
+          exitCode: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+          stdout: String(stdout ?? '').slice(0, maxBytes),
+          stderr: String(stderr ?? '').slice(0, maxBytes),
+          timedOut,
+          error: timedOut ? `命令超过 ${timeoutMs}ms 未结束，已终止进程组。` : null,
+          truncated: false
+        })
       })
-    })
+    } catch (err) {
+      // spawn 同步抛（E2BIG 之类）不能让异常冒到路由层。
+      done({ exitCode: null, stdout: '', stderr: '', timedOut: false, error: describeSpawnError(err), truncated: false })
+      return
+    }
+    // 这个定时器**不能 unref**：命令只剩后台子进程占着 stdio 时，事件循环会没有别的 ref，
+    // 进程直接退出或挂住，超时永远不触发（沙盒实测：unref 后整条路由卡死）。
+    const timer = setTimeout(() => {
+      timedOutFlag = true
+      signalTree('SIGTERM')
+      // 无视 SIGTERM 的进程补一刀，避免带凭证的孙进程继续跑。
+      graceTimer = setTimeout(() => signalTree('SIGKILL'), 2000)
+    }, timeoutMs)
+    child.on('close', () => clearTimeout(timer))
   })
 }
 
@@ -512,7 +794,9 @@ async function resolveWorkspace (input, exec) {
   if (!registry) return null
   const byId = list.find((w) => w.id === input)
   if (byId) return shape(byId)
-  const abs = path.resolve(input)
+  // 路径形式：`resolve` 已从 node:path 导入（早期版本误用了未导入的 `path` 命名空间，
+  // 导致传路径时直接 ReferenceError）。
+  const abs = resolve(input)
   try {
     const exact = await registry.resolveByPath?.(abs)
     if (exact) return shape(exact, abs)
@@ -792,8 +1076,14 @@ async function handle (req, res) {
       try {
         // 解锁即保存本机钥匙文件：之后 CLI / systemd 才能零输入使用（面板文案也是这么说的）。
         await saveKeyFile(store.credentialSnapshot())
+        // 用口令解锁成功时，把该口令补写到本机口令文件。这样「第二台机器拉取后要用
+        // 远端口令解锁一次」的流程走完，--passphrase-file / systemd 的消费者立刻可用，
+        // 不需要再手动点一次「保存到本机」。
+        if (!body.useKeyFile && String(body.passphrase ?? '').length > 0) {
+          await savePassphraseFile(String(body.passphrase))
+        }
       } catch (err) {
-        warning = (warning ? warning + '；' : '') + '保存本机钥匙文件失败：' + describeFailure(err)
+        warning = (warning ? warning + '；' : '') + '保存本机凭据文件失败：' + describeFailure(err)
       }
       state.unlockedAt = nowIso()
       state.lastError = null
@@ -898,6 +1188,7 @@ async function handle (req, res) {
       if (store.isLocked()) { sendJson(res, 423, { ok: false, error: '金库已锁定，请先解锁' }); return }
       const key = String(body.key ?? '')
       if (!KEY_RE.test(key)) { sendJson(res, 400, { ok: false, error: '键名需匹配 ^[A-Z][A-Z0-9_]*$' }); return }
+      if (isReservedEnvKey(key)) { sendJson(res, 400, { ok: false, error: reservedKeyMessage(key) }); return }
       const existing = store.get(key)
       if (existing && !existing.deleted) { sendJson(res, 409, { ok: false, error: `键名已存在：${key}` }); return }
       const known = store.groups()
@@ -919,6 +1210,19 @@ async function handle (req, res) {
       if (store.isLocked()) { sendJson(res, 423, { ok: false, error: '金库已锁定，请先解锁' }); return }
       const existing = store.get(secretMatch[1])
       if (!existing || existing.deleted) { sendJson(res, 404, { ok: false, error: '凭证不存在或已删除' }); return }
+      // 可选乐观锁：调用方带上「我打开编辑框时看到的 revision」，别人先改过就 409。
+      // 不带就仍是 last-write-wins（CLI/脚本兼容），面板会带。
+      if (body.ifRevision !== undefined && body.ifRevision !== null) {
+        const expected = Number(body.ifRevision)
+        if (!Number.isFinite(expected) || expected !== existing.revision) {
+          sendJson(res, 409, {
+            ok: false,
+            error: `这条凭证已经被改过（你看到的是 rev ${body.ifRevision}，现在是 rev ${existing.revision}）：请关掉编辑框、刷新后重新修改。`,
+            revision: existing.revision
+          })
+          return
+        }
+      }
       const patch = {}
       if (body.value !== undefined) patch.value = String(body.value)
       if (body.note !== undefined) patch.note = String(body.note)
@@ -929,6 +1233,7 @@ async function handle (req, res) {
       if (body.newKey !== undefined && body.newKey !== '') {
         const newKey = String(body.newKey)
         if (!KEY_RE.test(newKey)) { sendJson(res, 400, { ok: false, error: '新键名需匹配 ^[A-Z][A-Z0-9_]*$' }); return }
+        if (isReservedEnvKey(newKey)) { sendJson(res, 400, { ok: false, error: reservedKeyMessage(newKey) }); return }
         patch.newKey = newKey
       }
       const item = store.update(secretMatch[1], patch)
@@ -950,6 +1255,12 @@ async function handle (req, res) {
       return
     }
 
+    // 面板「运行」页：按分组/键名注入凭证后执行命令。
+    //
+    // 注意它与 Agent 工具 bws_run 的边界不同：这条路由**不做工作区授权矩阵判定**，
+    // 因为面板本身就是「人已经解锁金库后」的管理员界面（同机 + 解锁态 + 自定义头）。
+    // 授权矩阵是给 Agent 会话用的：会话身份来自 cwd，而 HTTP 请求没有会话身份。
+    // 这条差异在 README「路由」一节里明确写出来，避免被误当成两条等价的入口。
     if (path === `${ROUTE_PREFIX}/run` && method === 'POST') {
       if (!guardWrite(req, res)) return
       const body = await readJsonBody(req)
@@ -975,24 +1286,35 @@ async function handle (req, res) {
       }
       const command = String(body.command ?? '').trim()
       if (!command) { sendJson(res, 400, { ok: false, error: 'command 不能为空' }); return }
+
+      // 保留键（PATH/LD_PRELOAD…）不进子进程环境：它们只用来改变加载行为，
+      // 不该作为凭证承载值；静默跳过并把名字回给面板，避免「注入成功但命令跑不了」。
+      const { injectable, reserved } = partitionInjectable(injected)
+      const budget = checkEnvBudget(injectable)
+      if (!budget.ok) { sendJson(res, 413, { ok: false, error: budget.error, oversized: budget.oversized }); return }
+
       const useShell = body.shell !== false
+      // 超时可由面板传（与 bws_run 工具同一区间：1s–120s，默认 30s）。
+      // 以前这里硬编码 120000，面板上跑一条卡住的命令只能干等两分钟。
+      const timeoutMs = Math.min(Math.max(Number.parseInt(body.timeoutMs, 10) || 30000, 1000), 120000)
       const started = Date.now()
-      const result = await new Promise((resolvePromise) => {
-        execFile(useShell ? 'bash' : command.split(/\s+/)[0], useShell ? ['-c', command] : command.split(/\s+/).slice(1), {
-          env: { ...process.env, ...injected },
-          timeout: 120000,
-          maxBuffer: 4 * 1024 * 1024
-        }, (err, stdout, stderr) => {
-          resolvePromise({
-            ok: !err,
-            exitCode: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
-            stdout: String(stdout ?? '').slice(0, 100000),
-            stderr: String(stderr ?? '').slice(0, 100000),
-            error: err && err.killed ? 'timed out' : (err ? describeFailure(err) : null)
-          })
-        })
+      const result = useShell
+        ? await runDetached(command, injectable, { timeoutMs, maxBytes: 100000 })
+        : await runExecFile(command, injectable, { timeoutMs, maxBytes: 100000 })
+      sendJson(res, 200, {
+        ok: true,
+        success: result.exitCode === 0 && !result.error,
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        timedOut: result.timedOut,
+        timeoutMs,
+        error: result.error,
+        truncated: result.truncated,
+        skipped: reserved,
+        durationMs: Date.now() - started,
+        injected: Object.keys(injectable)
       })
-      sendJson(res, 200, { ok: true, success: result.ok, ...result, durationMs: Date.now() - started, injected: Object.keys(injected) })
       return
     }
 
@@ -1000,7 +1322,8 @@ async function handle (req, res) {
       if (!guardWrite(req, res)) return
       const body = await readJsonBody(req)
       const direction = String(body.direction ?? 'push')
-      const result = direction === 'pull' ? await syncPull() : await syncPush()
+      // 拉取同样排进仓库队列：它与「保存凭证触发的提交」并发时会抢同一把 ref lock。
+      const result = direction === 'pull' ? await serializeRepoWork(() => syncPull()) : await syncPush()
       sendJson(res, 200, { ok: true, success: result.ok !== false, direction, ...result })
       return
     }
@@ -1009,9 +1332,16 @@ async function handle (req, res) {
       if (!guardWrite(req, res)) return
       const body = await readJsonBody(req)
       const list = Array.isArray(body.remotes) ? body.remotes : []
+      // 内嵌凭据（user:token@host）一律剥掉：config.json 与 .git/config 都不该出现明文 token。
+      const stripped = []
       const remotes = list
         .filter((r) => r && typeof r.url === 'string' && /^(https?:\/\/|git@|ssh:\/\/|file:\/\/|\/)/.test(r.url))
-        .map((r, i) => ({ name: String(r.name ?? (i === 0 ? 'origin' : `remote${i}`)), url: r.url }))
+        .map((r, i) => {
+          const name = String(r.name ?? (i === 0 ? 'origin' : `remote${i}`))
+          const safe = git.sanitizeRemoteUrl(r.url)
+          if (safe.stripped) stripped.push({ name, url: safe.url })
+          return { name, url: safe.url }
+        })
       await saveConfig({ remotes })
       const cfg = state.config
       await git.ensureRepo(cfg.repoDir, { branch: cfg.branch })
@@ -1022,7 +1352,17 @@ async function handle (req, res) {
           try { await git.removeRemote(cfg.repoDir, name) } catch (err) { console.warn('[dsh-bws] 删除旧远端失败：' + describeFailure(err)) }
         }
       }
-      sendJson(res, 200, { ok: true, remotes })
+      sendJson(res, 200, {
+        ok: true,
+        remotes,
+        ...(stripped.length > 0
+          ? {
+              credentialsStripped: true,
+              warning: 'URL 里的用户名/令牌已移除，不会写入 config.json 或 git 配置；' +
+                '推送认证请用本机 git 凭据（credential helper / gh auth setup-git / SSH key）。'
+            }
+          : {})
+      })
       return
     }
 
@@ -1044,6 +1384,16 @@ async function handle (req, res) {
 
     sendJson(res, 404, { ok: false, error: `no route: ${method} ${path}` })
   } catch (err) {
+    // 请求体超限是 413（Payload Too Large），不是笼统的 400：客户端应据此改小 payload，
+    // 而不是以为请求格式错了。
+    if (err instanceof BodyTooLargeError) {
+      sendJson(res, 413, {
+        ok: false,
+        error: `请求体过大（上限 ${Math.round(err.limit / 1024 / 1024)}MB）。大对象请改用文件形态或拆小。`,
+        limitBytes: err.limit
+      })
+      return
+    }
     state.lastError = describeFailure(err)
     sendJson(res, 400, { ok: false, error: describeFailure(err) })
   }
@@ -1071,7 +1421,7 @@ export function apply (ctx, config = {}) {
   ctxRef = ctx
   mountedInProcess = true
   getStore()
-  loadConfig().catch(() => {})
+  loadConfig().then(() => healGitRemoteCredentials()).catch(() => {})
 
   let disposeTools = null
   try {

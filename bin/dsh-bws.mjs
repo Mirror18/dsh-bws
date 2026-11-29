@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { openStore, KEY_RE, blobAad } from '../lib/store.js'
+import { checkEnvBudget, describeSpawnError, isReservedEnvKey, reservedKeyMessage } from '../lib/exec.js'
 import { deriveKey, open as openBlob, newSalt, KDF_DEFAULTS } from '../lib/crypto.js'
 import * as git from '../lib/sync.js'
 
@@ -262,6 +263,16 @@ async function exportAfterRotate (dir, store, message = 'chore: 修改主口令'
   }
 }
 
+/** 清掉 runtimeDir 里上一轮遗留的明文文件（只处理本目录下的普通文件，不递归）。 */
+async function clearStaleRuntimeFiles (runtimeDir) {
+  let entries
+  try { entries = await fs.promises.readdir(runtimeDir, { withFileTypes: true }) } catch { return }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    try { await fs.promises.unlink(join(runtimeDir, entry.name)) } catch {}
+  }
+}
+
 function selectSecrets (store, options) {
   const all = store.list()
   if (options.keys.length > 0) {
@@ -279,9 +290,13 @@ function selectSecrets (store, options) {
 const [command = '', ...argv] = process.argv.slice(2)
 const options = parseArgs(argv)
 
-if (!command || options.help || command === 'help') {
+// `--help` / `-h` 会被当成「命令」出现在第一位（不在 argv 里），必须单独认一下：
+// 否则它会走「未知命令」分支，用法打到 stderr 并以 2 退出——`set -e` 脚本探测 CLI
+// 是否可用时会把它当成失败。
+const wantsHelp = options.help || command === 'help' || command === '--help' || command === '-h'
+if (!command || wantsHelp) {
   process.stdout.write(USAGE)
-  process.exit(command ? 0 : 2)
+  process.exit(wantsHelp ? 0 : 2)
 }
 
 if (command === 'passwd' || command === 'passphrase') {
@@ -491,10 +506,22 @@ if (command === 'run' || command === 'exec') {
 
   const env = { ...process.env }
   const injected = []
+  const skippedReserved = []
   for (const item of items) {
+    // 保留键名（PATH/LD_PRELOAD…）不注入：它们会改掉子进程的加载行为，把命令跑废。
+    if (isReservedEnvKey(item.key)) { skippedReserved.push(item.key); continue }
     env[item.key] = store.reveal(item.key)
     injected.push(item.key)
   }
+  if (skippedReserved.length > 0 && !options.quiet) {
+    process.stderr.write('dsh-bws: 已跳过系统环境变量同名键（不能作为凭证）：' +
+      skippedReserved.join('、') + '\n')
+  }
+  // 体积预检：不做的话 spawn 会同步抛 E2BIG，连错误信息都没有（单条上限 131072 字节）。
+  const budget = checkEnvBudget(
+    Object.fromEntries(injected.map((key) => [key, env[key]]))
+  )
+  if (!budget.ok) { store.close(); fail(2, budget.error) }
 
   // --file：把密钥写成 0600 文件（供 ssh -i、PGPASSFILE 这类只认路径的消费者）。
   const materialized = []
@@ -505,6 +532,9 @@ if (command === 'run' || command === 'exec') {
     const runtimeDir = options.runtimeDir || join(process.env.XDG_RUNTIME_DIR || tmpdir(), 'dsh-bws')
     await mkdir(runtimeDir, { recursive: true, mode: 0o700 })
     await chmod(runtimeDir, 0o700).catch(() => {})
+    // 上一次被 SIGKILL / OOM 打断时，0600 明文会留在这个目录里（exit 钩子没机会跑）。
+    // 目录是自己的，先清掉上一轮的残留再物化本轮文件。
+    if (!options.keepFiles) await clearStaleRuntimeFiles(runtimeDir)
     for (const spec of options.files) {
       const eq = spec.indexOf('=')
       const key = eq === -1 ? spec : spec.slice(0, eq)
@@ -539,10 +569,21 @@ if (command === 'run' || command === 'exec') {
   ].filter(Boolean).join('；')
   if (!options.quiet) process.stderr.write('dsh-bws: ' + note + '\n')
 
-  const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', env })
-  const forward = (signal) => { try { child.kill(signal) } catch {} }
+  let child
+  try {
+    child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', env, detached: true })
+  } catch (err) {
+    // spawn 参数/环境超限是同步 throw（E2BIG/ENAMETOOLONG）：给一句人话，别甩 errno。
+    cleanup(); store.close(); fail(2, `无法执行 ${cmd[0]}：${describeSpawnError(err)}`)
+  }
+  // 整组转发信号：命令自己 fork 的后台进程也跟着收掉，否则明文会留在活着但被遗忘的进程里。
+  const forward = (signal) => {
+    try { process.kill(-child.pid, signal) } catch {
+      try { child.kill(signal) } catch {}
+    }
+  }
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => forward(signal))
-  child.on('error', (err) => { cleanup(); fail(2, `无法执行 ${cmd[0]}：${err.message}`) })
+  child.on('error', (err) => { cleanup(); fail(2, `无法执行 ${cmd[0]}：${describeSpawnError(err)}`) })
   child.on('exit', (code, signal) => { cleanup(); process.exit(signal ? 128 : (code ?? 1)) })
 } else {
   fail(2, `未知命令：${command}\n\n${USAGE}`)

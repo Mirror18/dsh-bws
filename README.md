@@ -76,7 +76,9 @@ $DSH_HOME/dsh-bws/            # 默认 ~/.dsh/dsh-bws
 远端可配一个或两个（面板默认给 `origin` / `gitee` 两个名字），在「同步」页填 URL 后推送/拉取；只填一个也行。
 
 - 推送用的是**本机已有的 git 凭据**（SSH key 或 credential helper），插件不保存任何 git token，也不碰远端账号。
-- 同一台机器 last-write-wins（按 revision）；两台机器改同一条时，拉取会报冲突并保留本地版本，需要人工择一。
+- 同一台机器：面板编辑带 `ifRevision`（打开编辑框时的 revision），别人先改过就 409 提示刷新，
+  不会无声覆盖；脚本/CLI 不带该字段时仍是 last-write-wins。两台机器改同一条时，拉取会报
+  冲突并保留本地版本，需要人工择一。
 - git 历史抹不掉：删掉的条目在旧提交里仍有密文。真正作废要**轮换**该密钥本身。
 
 ## 凭证规范 skill
@@ -134,10 +136,14 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 | 工具 | 做什么 | 边界 |
 |---|---|---|
 | `bws_list` | 列条目：键名、分组、备注、长度 | 只列调用方 workspace 有权读的分组；**不返回值** |
-| `bws_run` | 把值注入环境变量，`bash -c` 执行一条命令，回 exit/stdout/stderr | 值不进参数、不进日志；被拒的键列在 `skipped` |
-| `bws_grant` | 给一个工作区授权某个项目层分组（read / write / none） | 新建工作区后用它接入；通用层分组拒绝单独授权 |
+| `bws_run` | 把值注入环境变量，`bash -c` 执行一条命令，回 exit/stdout/stderr | 值不进参数、不进日志；被拒的键列在 `skipped`，保留键名列在 `reserved` |
+| `bws_grant` | 给一个工作区授权某个项目层分组（read / write / none） | **调用方自己对该分组必须有 write** 才能改授权；通用层分组拒绝单独授权 |
 
-权限用的是面板「授权」里那份配置：调用方 workspace 由 `exec.agent.session.header.cwd` 经 `workspaceRegistry.resolveByPath()`（async）解析，解析不到再按已注册工作区做最长路径前缀匹配。通用层默认可读写，项目层需要显式授权，否则工具报「没有权限读取这些凭证」。
+权限用的是面板「授权」里那份配置：调用方 workspace 由 `exec.agent.session.header.cwd` 经 `workspaceRegistry.resolveByPath()`（async）解析，解析不到再按已注册工作区做最长路径前缀匹配（两侧都先 `realpath`，符号链接目录也能对上）。
+
+**解析不到工作区 = 一律拒绝。** 这不是「退化成匿名身份」：一个连工作区都认不出来的会话（cwd 在沙盒外、或临时目录）拿不到任何分组——包括通用层。通用层对「所有工作区」可读写，前提是你确实是一个工作区。0.4 之前这里返回空串并放行，导致任何沙盒外的会话都能读到通用层里的全部 token。
+
+**授权是管理员动作。** `bws_grant` 会先检查调用方对该分组的级别，不是 `write` 就拒绝（`write` 是权限上限，所以这条判断同时挡住了自我提权）。真要做授权变更，请在面板「授权」页由人操作，或在本来就有 `write` 的会话里执行。
 
 **刻意不提供「把值交给模型」的工具。** 明文一旦回到会话，就会永久留在会话记录里，与这个插件存在的理由冲突。要让命令用上凭证就交给 `bws_run`；需要落地到文件就在命令里重定向。
 
@@ -156,7 +162,7 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 | `POST /bws/groups/save` | 保存分组层级与授权 |
 | `POST /bws/secret/<KEY>/reveal` | 取一次明文（未解锁 423） |
 | `POST /bws/secrets` · `POST /bws/secret/<KEY>` · `POST /bws/secret/<KEY>/delete` | 新建/修改/删除 |
-| `POST /bws/run` | 注入环境变量执行命令，返回 exit/stdout/stderr |
+| `POST /bws/run` | 注入环境变量执行命令，返回 exit/stdout/stderr（**面板速查入口，同机信任边界内**；可传 `timeoutMs` 1s–120s，见下） |
 | `POST /bws/sync` · `POST /bws/remotes/save` | 推送/拉取、保存远端 |
 | `POST /bws/import-bws` | 从 Bitwarden Secrets Manager 一次性迁移 |
 | `POST /bws/config/save` | 面板设置（`autoLockMinutes` 0–240，0=关闭） |
@@ -165,9 +171,31 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 
 写操作要求 `x-dsh-bws: 1` 头 + `application/json`（浏览器会先发 CORS 预检，跨站页面伪造不了）。宿主路由不在 `/api` 的 cookie 认证之后，所以还要求 Host 头是 loopback。
 
+**`POST /bws/run` 是给人在面板上用的速查入口，不是安全控制点。**
+
+它要求 loopback + 解锁态 + `x-dsh-bws` 头，天然只在「本人已经坐在本机、刚刚解开库」的场合可用。
+同一台机器上的提权本来就不在威胁模型里——能改 `vault.db`、能读进程内存的人早就不需要走这条路了。
+所以这条路由**不做工作区授权矩阵判定**（HTTP 请求没有会话身份，硬套只会制造假安全）：授权矩阵约束的是
+Agent 会话，对应 `bws_run` 工具。保留它是因为勾选几个键、跑一条命令看返回值，在面板上确实比让模型代劳方便。
+
+真正要在意的是**环境污染**，这也是本插件断言最重的地方：
+
+- 键名污染：`PATH` / `LD_PRELOAD` / `NODE_OPTIONS` 这类名字写都写不进去（`lib/envkeys.js`）。
+- 体积污染：合并后的环境（含继承来的变量）在 spawn 前就体检，超限明确说清是凭证大还是环境脏。
+- 残留污染：子进程自成进程组，超时整组收掉；`--file` 每轮启动先清场。
+- 凭据外溢：远端 URL 里的 token 摘掉再落盘。
+
+换句话说，`/bws/run` 不设防的是「谁能调用」，设防的是「调用之后把什么留在机器上」。
+
 ## 边界
 
 - **argv 会进进程表**：`dsh-bws run` 的命令行本身对同机其他用户可见；值只走环境变量，所以别在命令行里 `echo $SECRET`。
+- **注入环境有体积上限**：单个环境变量上限 128KB（Linux `MAX_ARG_STRLEN`），总量也有限制。预检查的是**合并后的环境**（当前进程 + 注入值）——继承环境里已经有一个超大变量时，任何子进程都起不来，`bws_run` 会明确告诉你问题出在环境而不是凭证。PEM 证书链、大型 JSON 这类大对象不要当环境变量注入，请改用 `--file` 落成 0600 文件后用路径引用。面板 `/bws/run` 同样返回 413。
+- **请求体上限 8MB**：超过返回 413（不是 400），且服务端会把剩余请求体读完再响应，不会影响同一条 keep-alive 连接上的后续请求。
+- **键名不能用系统变量**：`PATH` / `LD_PRELOAD` / `NODE_OPTIONS` / `BASH_ENV` 这类名字在写入时就会被拒绝（见 `lib/envkeys.js`）。它们被注入会改掉子进程的加载行为，把命令环境整个毁掉。
+- **超时会收掉整棵进程树**：`bws_run`、面板「试运行」与 `dsh-bws run` 都先试进程组（快且准），拿不到独立进程组时退化成按 `ps --ppid` 递归清理——容器/PID 命名空间里 `detached` 未必真能建出独立进程组，那时只靠进程组会留下带凭证的孙进程。超时值：`bws_run` 与面板都接受 1s–120s，默认 30s。
+- **`run --file` 的明文清理**：正常情况下命令退出即删。进程被 `SIGKILL`/OOM 打断时清不掉，所以每次启动会先清空自己的 runtime 目录（`$XDG_RUNTIME_DIR/dsh-bws`）再物化本轮文件。
+- **远端 URL 不含凭据**：`https://user:token@host/...` 这种写法会被自动剥离 userinfo 再保存，`config.json` 与 `<repo>/.git/config` 里都不会留明文 token。认证请用本机 git 凭据（`gh auth setup-git` / credential helper / SSH key）。旧配置里的凭据会在启动时迁移掉。
 - **解锁状态在进程里**：dsh-web 重启后要重新解锁；依赖它的服务需要在解锁后再启动。
 - **口令丢了就没了**：没有找回通道。换口令用面板「同步 → 主口令」或 `dsh-bws passwd`：信封库只重新包裹 vaultKey（不重加密），经典库会逐条重加密。两者都不需要重建金库；经典库的多机换口令仍需按 DEPLOY §6 重建各机本地库。
 - 不提供 TOTP、浏览器自动填充——那是个人保险库（`bw`）的事，本插件管的是机器上服务的凭证。
