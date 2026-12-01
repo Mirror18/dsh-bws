@@ -145,13 +145,29 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 
 **授权是管理员动作。** `bws_grant` 会先检查调用方对该分组的级别，不是 `write` 就拒绝（`write` 是权限上限，所以这条判断同时挡住了自我提权）。真要做授权变更，请在面板「授权」页由人操作，或在本来就有 `write` 的会话里执行。
 
+### 锁定 = agent 闸门（0.4.2）
+
+面板上的「锁定」不只是清空面板进程里的密钥：**锁着的时候三个 agent 工具一律被拒**——
+`bws_list` 连键名都不给、`bws_run` 不注入、`bws_grant` 不能改授权。拒绝理由里会写明
+「请人工在面板解锁」，模型没法自救，也不该改走 CLI。
+
+- **只约束 agent。** CLI（`bin/dsh-bws.mjs`）和服务器上的凭证脚本用钥匙文件自行开库，
+  不看这个状态，任何时候都能用。这正是两者的分工：agent 是不可控的一侧，要有人管的闸门；
+  脚本是可预期的自动化，要的是稳定可用。
+- **自动锁三态**：`autoLockMinutes = 0` 是**永不自动锁**（长任务、确认无影响时用），
+  5/15/30/60/120 是空闲锁定，手动「锁定」随时可锁。面板「同步」页的下拉框同时提供这几种。
+- **空闲计时含 agent 活动**：以前只有面板 HTTP 请求会续期，纯 agent 会话的时钟永远停在 0，
+  自动锁对 agent 路径等于不存在。现在未锁的 agent 调用也续期；但**被拒的调用绝不续期**，
+  否则 agent 反复撞门就能把「永不锁」自己撬开。
+- 锁 → 面板解锁 → agent 自动恢复，不需要额外操作。
+
 **刻意不提供「把值交给模型」的工具。** 明文一旦回到会话，就会永久留在会话记录里，与这个插件存在的理由冲突。要让命令用上凭证就交给 `bws_run`；需要落地到文件就在命令里重定向。
 
 ## 路由（同源，仅 loopback Host）
 
 | 路由 | 作用 |
 |---|---|
-| `GET /bws/status` | initialized / locked / 条数 / 远端 / 最近同步 / 空闲锁定分钟数 |
+| `GET /bws/status` | initialized / locked / `lockedReason`(manual·idle·relock) / `agentAllowed` / 条数 / 远端 / 最近同步 / 空闲锁定分钟数 |
 | `POST /bws/setup` | 首次建库（口令 ≥ 8；同时写 key / passphrase 文件） |
 | `POST /bws/unlock` · `POST /bws/lock` | 解锁/锁定（解锁状态只在进程内；`unlock` 支持 `useKeyFile`） |
 | `POST /bws/passwd` | 换主口令（`current`+`next`，或 `useKeyFile`+`next`；信封库只换包裹） |
@@ -165,9 +181,9 @@ dsh-bws check                                # 校验本机钥匙/口令能否�
 | `POST /bws/run` | 注入环境变量执行命令，返回 exit/stdout/stderr（**面板速查入口，同机信任边界内**；可传 `timeoutMs` 1s–120s，见下） |
 | `POST /bws/sync` · `POST /bws/remotes/save` | 推送/拉取、保存远端 |
 | `POST /bws/import-bws` | 从 Bitwarden Secrets Manager 一次性迁移 |
-| `POST /bws/config/save` | 面板设置（`autoLockMinutes` 0–240，0=关闭） |
+| `POST /bws/config/save` | 面板设置（`autoLockMinutes` 0–240，**0=永不自动锁**；非法值回落 15） |
 
-空闲超过 `autoLockMinutes`（默认 15 分钟，可在面板「同步」页改）没有**除状态轮询以外**的 `/bws/*` 请求时，服务端会自动 `lock()`。面板每 30 秒的 `GET /bws/status` 探测不算活动，所以开着面板也会按时锁定；其它请求（打开/保存面板、CLI 不经过 HTTP）会续期。
+空闲超过 `autoLockMinutes`（默认 15 分钟，可在面板「同步」页改；0 = 永不自动锁）没有活动时，服务端会自动 `lock()`。活动 = **非状态轮询**的 `/bws/*` 请求 + 未锁状态下成功的 agent 工具调用；面板每 30 秒的 `GET /bws/status` 不算，CLI 不经过 HTTP 所以也不参与。计时基准取「解锁时刻」与「最后一次活动」中的较晚者，`0` 时整段计时直接关闭。锁定后 agent 工具全部被拒、面板路由返回 423，解锁后恢复。
 
 写操作要求 `x-dsh-bws: 1` 头 + `application/json`（浏览器会先发 CORS 预检，跨站页面伪造不了）。宿主路由不在 `/api` 的 cookie 认证之后，所以还要求 Host 头是 loopback。
 

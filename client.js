@@ -853,7 +853,10 @@ window.__ModuleLoader__.load({
             title: groups.length === 0 ? '先在「授权」页新建一个分组' : '新建一条凭证',
           }, '新建'),
           h('button', { type: 'button', className: 'bwsx-btn', disabled: busy, onClick: loadVault }, busy ? '读取中…' : '刷新'),
-          h('button', { type: 'button', className: 'bwsx-btn', onClick: doLock, title: '清空内存中的密钥' }, '锁定'),
+          h('button', {
+            type: 'button', className: 'bwsx-btn', onClick: doLock,
+            title: '锁定：清空内存中的密钥，并让 agent 的 bws_* 工具一律被拒（CLI / 服务器脚本不受影响）',
+          }, '锁定'),
         ),
       )
 
@@ -1186,8 +1189,18 @@ window.__ModuleLoader__.load({
           h('select', {
             value: String((status && status.autoLockMinutes != null) ? status.autoLockMinutes : 15),
             onChange: (event) => saveAutoLock(Number(event.target.value)),
-          }, [0, 5, 15, 30, 60, 120].map((m) => h('option', { key: m, value: String(m) }, m === 0 ? '关闭' : m + ' 分钟'))),
+          }, [5, 15, 30, 60, 120, 0].map((m) => h('option', { key: m, value: String(m) }, m === 0 ? '永不自动锁' : m + ' 分钟'))),
         ),
+        h('div', { className: 'bwsx-hint' },
+          '锁着的时候 agent 的 bws_* 工具一律被拒（读不到键名、注入不了命令、改不了授权）；'
+          + '面板解锁后 agent 自动恢复。CLI 与服务器上的凭证脚本不受影响。'
+          + '「永不自动锁」用于长任务：金库一直开着，直到你手动锁定。'),
+        status && status.locked && status.lockedReason
+          ? h('div', { className: 'bwsx-hint', 'data-kind': 'err' },
+              '当前锁定原因：' + (status.lockedReason === 'idle' ? '空闲超时自动锁定'
+                : status.lockedReason === 'relock' ? '密钥已更换，需重新解锁'
+                : '手动锁定'))
+          : null,
         status && status.lastSync && status.lastSync.at
           ? h('div', { className: 'bwsx-hint' }, '上次同步：' + new Date(status.lastSync.at).toLocaleString('zh-CN', { hour12: false }))
           : h('div', { className: 'bwsx-hint' }, '还没有同步过。'),

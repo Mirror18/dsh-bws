@@ -205,6 +205,8 @@ function guardWrite (req, res) {
 const state = {
   store: null,
   unlockedAt: null,
+  // 'manual' | 'idle' | 'relock' | null：agent 的拒绝文案据此说明是谁锁的。
+  lockedReason: null,
   config: null,
   lastSync: null,
   lastError: null
@@ -286,28 +288,125 @@ async function healGitRemoteCredentials () {
 }
 
 // ---------------------------------------------------------------- 空闲自动锁定
-/** 最近一次访问时间；置 0 表示当前没有解锁会话，不需要计时。 */
+/**
+ * 最近一次访问时间；0 表示「本会话还没登记过活动」。
+ *
+ * 两种来源：面板的 HTTP 请求（`touchActivity`）和 agent 工具调用（`agentGate`，
+ * 仅在**未锁**时登记）。没有这一步，纯 agent 的会话绕过了所有 HTTP 请求，
+ * 自动锁的时钟永远停在 0，等于自动锁对整个 agent 路径不存在。
+ */
 let lastActivityAt = 0
 
+/** 面板侧的活动：任何非 status 的 HTTP 请求。 */
 function touchActivity () {
   lastActivityAt = Date.now()
 }
 
-/** 检查一次空闲状态；拆出来是为了能在测试里直接推进时间。 */
+/** 实际钟的 idle 毫秒数；默认读 `Date.now`，测试可覆盖以推进时间。 */
+let idleClock = () => Date.now()
+
+/** 测试用：把空闲时钟偏移到「现在 + ms」，模拟这段时间没人碰金库。 */
+export function __advanceIdleClock (ms) {
+  const base = Date.now()
+  idleClock = () => base + Number(ms || 0)
+}
+
+/** autoLockMinutes 的默认值（配置里没写、或写得不可信时用它）。 */
+const DEFAULT_AUTO_LOCK_MINUTES = 15
+
+/**
+ * 解析空闲锁定分钟数。
+ *
+ * - 0 = 永不自动锁：用户明确选了「永不」，长任务跑测试时需要这个（锁了就不再碰金库，
+ *   但也不要被时间打断）。
+ * - 负数 / 非数字 = 当成没设置，回落到默认值，**不能**退化成 0——0 是「关闭自动锁」，
+ *   一个坏配置不应该悄悄把闸门关掉。
+ */
+function autoLockMinutes () {
+  const raw = state.config?.autoLockMinutes
+  const minutes = Number(raw)
+  if (raw === undefined || raw === null || raw === '' || !Number.isFinite(minutes) || minutes < 0) {
+    return DEFAULT_AUTO_LOCK_MINUTES
+  }
+  return minutes
+}
+
+/**
+ * 解锁时刻的基准。启用时钟的起点取 max(解锁时间, 首次对话动)，所以：
+ * 解锁后一次都不碰 → 从解锁算起；碰过 → 从最后一次碰算起。
+ */
+let sessionStartedAt = 0
+
+function resetSessionClock () {
+  sessionStartedAt = Date.now()
+  lastActivityAt = 0
+}
+
+/**
+ * 检查一次空闲状态；拆出来是为了能在测试里直接推进时间。
+ *
+ * 0 必须是真正的「永不」：早期版本在 `lastActivityAt === 0` 时直接 return，
+ * 结果是「解锁后什么都没做」反而永远不会被锁，闸门形同不存在。
+ */
 function tickAutoLock () {
   const store = state.store
-  if (!store || store.isLocked() || lastActivityAt === 0) return false
-  const minutes = Number(state.config?.autoLockMinutes ?? 15)
+  if (!store || store.isLocked()) return false
+  const minutes = autoLockMinutes()
   if (!(minutes > 0)) return false
-  if (Date.now() - lastActivityAt < minutes * 60_000) return false
+  const base = sessionStartedAt || lastActivityAt
+  if (!base) return false
+  if (idleClock() - base < minutes * 60_000) return false
   store.lock()
-  lastActivityAt = 0
-  state.unlockedAt = null
+  markLocked('idle')
   console.log('[dsh-bws] 空闲超过 ' + minutes + ' 分钟，已自动锁定')
   return true
 }
 
-/** 每 30 秒检查一次：超过 autoLockMinutes 没有访问就锁定（0 = 关闭）。 */
+/**
+ * agent 工具的统一入口闸。锁着就一律拒绝；没锁就登记一次活动（并把自动锁时钟推后）。
+ *
+ * 关键的一条：**锁定时绝不登记活动**。否则 agent 只要不停调工具（哪怕每次都被拒），
+ * 时间戳就永远新鲜，「永不锁」会被 agent 自己撬开。
+ */
+function agentGate () {
+  const store = state.store
+  if (!store) return { ok: false, error: '凭证金库还没有初始化：请到 设置 → 内置插件 → 凭证金库 设置主口令' }
+  if (store.isLocked()) {
+    const why = state.lockedReason === 'idle'
+      ? '（空闲超时自动锁定）'
+      : (state.lockedReason === 'manual' ? '（人工手动锁定）' : '')
+    return {
+      ok: false,
+      lockedReason: state.lockedReason,
+      error: '凭证金库已锁定' + why + '：这是人工设的闸门，锁着的时候 agent 不能读凭证、不能执行注入命令、不能改授权。' +
+        '请等人在 设置 → 内置插件 → 凭证金库 解锁；本工具不能自己解锁，也不要用 CLI 绕过。'
+    }
+  }
+  // 解析不出配置时 autoLockMinutes() 会回落到默认值，这里只要确认它不是「永不锁」即可。
+  // 无论如何都推后时间戳：这是 agent 正在使用金库的事实。
+  lastActivityAt = idleClock()
+  return { ok: true }
+}
+
+/** 解锁后的统一收尾：重置空闲时钟，并清掉上一次锁定的原因。 */
+function markUnlocked () {
+  state.unlockedAt = nowIso()
+  state.lockedReason = null
+  resetSessionClock()
+}
+
+/**
+ * 锁定的统一收尾。`reason` 为 'manual' / 'idle' / 'relock'（换密钥后内存密钥失效）。
+ * agent 的拒绝文案会带上原因，让人一眼看出是「我锁的」还是「超时锁的」。
+ */
+function markLocked (reason) {
+  state.lockedReason = reason
+  state.unlockedAt = null
+  lastActivityAt = 0
+  sessionStartedAt = 0
+}
+
+/** 每 30 秒检查一次：超过 autoLockMinutes 没有访问就锁定（0 = 永不自动锁）。 */
 function startAutoLockTimer () {
   const timer = setInterval(tickAutoLock, 30_000)
   timer.unref?.()   // 不因为这个定时器把宿主进程挂住
@@ -435,6 +534,7 @@ async function syncPull () {
   // 新机器用远端的盐重设了 KDF：内存里那把密钥已经对不上，必须重新解锁。
   if (imported?.relock) {
     getStore().lock()
+    markLocked('relock')
     // 本机口令文件此刻大概率还是「建占位库时随手设的那个口令」，用它解锁只会一直
     // 「口令不正确」。留一个已知失效的口令文件比没有更糟：systemd/CLI 会静默失败。
     // 这里直接清掉，DEPLOY §6 也据此提示「解锁一次即可重新写入」。
@@ -856,10 +956,13 @@ async function handle (req, res) {
         remotes: (cfg.remotes ?? []).map((r) => ({ name: r.name, url: r.url })),
         lastSync: state.lastSync,
         lastError: state.lastError,
-        autoLockMinutes: Number(cfg.autoLockMinutes ?? 15),
+        autoLockMinutes: autoLockMinutes(),
+        lockedReason: store.isLocked() ? state.lockedReason : null,
+        // agent 能用 ≠ 面板能用：这个字段回答「现在 agent 调 bws_* 会不会被挡」。
+        agentAllowed: !store.isLocked(),
         passphraseFile: (await readPassphraseFile()) ? passphraseFile() : null,
         keyFile: (await hasKeyFile()) ? keyFile() : null,
-        version: 2
+        version: 3
       })
       return
     }
@@ -896,7 +999,7 @@ async function handle (req, res) {
       const savedTo = await savePassphraseFile(passphrase)
       await saveKeyFile(store.credentialSnapshot())
       const warning = await commitChange('chore: 初始化金库')
-      state.unlockedAt = nowIso()
+      markUnlocked()
       sendJson(res, 200, { ok: true, initialized: true, locked: false, passphraseFile: savedTo, ...(warning ? { warning } : {}) })
       return
     }
@@ -981,6 +1084,7 @@ async function handle (req, res) {
       }
       if (pendingCheck && pendingCheck.relock) {
         store.lock()
+        markLocked('relock')
         sendJson(res, 409, { ok: false, error: '远端金库已更换密钥包裹，请先用新口令重新解锁后再换口令。' }); return
       }
       const nextKey = deriveKey(next, salt)
@@ -988,7 +1092,8 @@ async function handle (req, res) {
       const savedTo = await savePassphraseFile(next)
       await saveKeyFile(store.credentialSnapshot())
       const warning = await commitChange('chore: 修改主口令')
-      state.unlockedAt = nowIso()
+      // 换口令后内存里已经是新密钥，之前那次锁定原因不再适用；空闲计时重新开始。
+      markUnlocked()
       sendJson(res, 200, { ok: true, rotated, passphraseFile: savedTo, ...(warning ? { warning } : {}) })
       return
     }
@@ -1016,6 +1121,7 @@ async function handle (req, res) {
       try { pendingCheck = store.verifyPendingManifest() } catch (err) { sendJson(res, 409, { ok: false, error: describeFailure(err) }); return }
       if (pendingCheck && pendingCheck.relock) {
         store.lock()
+        markLocked('relock')
         sendJson(res, 409, { ok: false, error: '远端金库已更换密钥包裹，请先用新口令重新解锁后再升级。' }); return
       }
       let result
@@ -1085,17 +1191,17 @@ async function handle (req, res) {
       } catch (err) {
         warning = (warning ? warning + '；' : '') + '保存本机凭据文件失败：' + describeFailure(err)
       }
-      state.unlockedAt = nowIso()
+      markUnlocked()
       state.lastError = null
-      sendJson(res, 200, { ok: true, locked: false, ...(warning ? { warning } : {}) })
+      sendJson(res, 200, { ok: true, locked: false, lockedReason: null, ...(warning ? { warning } : {}) })
       return
     }
 
     if (path === `${ROUTE_PREFIX}/lock` && method === 'POST') {
       if (!guardWrite(req, res)) return
       getStore().lock()
-      state.unlockedAt = null
-      sendJson(res, 200, { ok: true, locked: true })
+      markLocked('manual')
+      sendJson(res, 200, { ok: true, locked: true, lockedReason: 'manual' })
       return
     }
 
@@ -1404,10 +1510,12 @@ function resetHostState () {
   try { state.store?.close?.() } catch {}
   state.store = null
   state.unlockedAt = null
+  state.lockedReason = null
   state.config = null
   state.lastSync = null
   state.lastError = null
   lastActivityAt = 0
+  sessionStartedAt = 0
   ctxRef = null
   mountedInProcess = false
 }
@@ -1429,6 +1537,7 @@ export function apply (ctx, config = {}) {
       store: getStore,
       groups: () => getStore().groups(),
       canAccess,
+      agentGate,
       workspaceOf,
       resolveWorkspace,
       exec: execWithEnv,

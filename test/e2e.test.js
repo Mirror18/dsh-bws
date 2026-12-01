@@ -527,18 +527,22 @@ test('空闲锁定：状态轮询不续期，到点锁定，写操作续期', as
   try {
     await withHost(root, 'lock', async () => {
       const panel = await startPanel([])
-      const { __testing } = await import('../index.js')
+      const { __testing, __advanceIdleClock } = await import('../index.js')
       try {
         await panel.request('POST', '/bws/setup', { passphrase: 'correct-horse-A' })
         await panel.request('POST', '/bws/config/save', { autoLockMinutes: 1 })
         assert.equal(typeof __testing?.tickAutoLock, 'function')
 
+        // 0.4.2 起「解锁」本身就会重置空闲时钟（sessionStartedAt），所以刚解锁时
+        // lastActivityAt 是 0；这里显式给一个非 0 值，才能验证轮询不续期。
+        __testing.setLastActivityAt(Date.now())
         const before = __testing.lastActivityAt()
         await new Promise((r) => setTimeout(r, 20))
         await panel.request('GET', '/bws/status')
         assert.equal(__testing.lastActivityAt(), before, '面板的 30 秒状态轮询不算用户活动')
 
-        __testing.setLastActivityAt(Date.now() - 61_000)
+        // 把空闲时钟往前拨 61 秒：比改 lastActivityAt 更贴近真实（解锁后什么都没做）。
+        __advanceIdleClock(61_000)
         __testing.tickAutoLock()
         let res = await panel.request('GET', '/bws/status')
         assert.equal(res.json.locked, true)
