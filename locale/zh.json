@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Bitwarden 凭证 (bws)",
-    "description": "查看 bws 组织下的项目、密钥名、备注与元数据。值留在 Bitwarden，下一期才按单次调用取值。",
+    "title": "凭证金库",
+    "description": "本地加密凭证金库：SQLite + AES-256-GCM 信封加密，口令派生密钥，git 多远端同步；给 Agent 提供 bws_list / bws_run / bws_grant 工具，明文不落盘、不进仓库、不进对话。",
     "detail": "docs/DETAIL.md"
   }
 }

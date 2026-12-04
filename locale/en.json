@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Bitwarden Secrets (bws)",
-    "description": "Browse the bws organization: projects, secret keys, notes and metadata. Values stay in Bitwarden and are only fetched for one explicit call in the next phase.",
+    "title": "Credential Vault",
+    "description": "Local encrypted credential vault: SQLite + AES-256-GCM envelope encryption, passphrase-derived keys, git multi-remote sync. Gives agents bws_list / bws_run / bws_grant tools; plaintext never touches disk, the repository, or the conversation.",
     "detail": "docs/DETAIL.md"
   }
 }

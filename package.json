@@ -1,6 +1,6 @@
 {
   "name": "dsh-bws",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": false,
   "type": "module",
   "description": "本地加密凭证金库：SQLite + AES-256-GCM，口令派生密钥，git 多远端同步；给 DeepSeek Harness 用的 Web 面板、Agent 工具与命令行。",
@@ -21,7 +21,8 @@
     "locale/*.json",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "dsh": {
     "bundle": {
@@ -35,7 +36,8 @@
     }
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=24.9.0",
+    "dsh": ">=0.2.2-rc.5"
   },
   "license": "Apache-2.0",
   "bin": {

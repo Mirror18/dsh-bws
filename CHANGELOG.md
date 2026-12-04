@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.4.3 (2026-12-01)
+
+首次公开发布准备：可发布到 npm，并可被 DSH 插件市场发现。
+
+### 变更
+
+- `package.json` 补 `engines.dsh: ">=0.2.2-rc.5"`。此前只有 `engines.node`，没有任何
+  DSH 版本兼容声明，`plugin_manager` 安装与升级时无法拦截不兼容的大版本。注意：DSH 的
+  engine 键**必须**叫 `dsh`，叫 `engines['dsh-plugin']` 会被校验器直接忽略。
+- 发布包补入 `CHANGELOG.md`；`.gitignore` 忽略 `*.tgz`。
+- `locale/zh.json`、`locale/en.json` 的 `meta.title` / `meta.description` 更新为当前插件
+  的真实定位。原文案停留在早期「Bitwarden Secrets 只读查看器」阶段，与实际功能不符
+  （面板早已是自建本地加密金库，`bws` 只用于一次性迁移的导入）。
+
 ## 0.4.2 (2026-12-01)
 
 把「锁定」变成 agent 侧真正的闸门，同时让自动锁第一次真正生效。
